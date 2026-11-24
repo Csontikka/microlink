@@ -420,6 +420,20 @@ esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
  * @brief Register callbacks
  */
 void microlink_set_state_callback(microlink_t *ml, microlink_state_cb_t cb, void *user_data);
+
+/**
+ * @brief The instance has to be restarted by the application
+ *
+ * Set when the node key expired and was replaced while the instance was
+ * running: the WireGuard interface and the relay session hold the old key
+ * and cannot be re-keyed in place. The application does stop / destroy /
+ * init / start; the new instance loads the new key and registers with it.
+ * The callback is called once, from the coordination task: do not stop the
+ * instance from inside it, hand the restart to another task.
+ */
+typedef void (*microlink_restart_cb_t)(microlink_t *ml, void *user_data);
+void microlink_set_restart_callback(microlink_t *ml, microlink_restart_cb_t cb, void *user_data);
+bool microlink_restart_requested(const microlink_t *ml);
 void microlink_set_peer_callback(microlink_t *ml, microlink_peer_cb_t cb, void *user_data);
 void microlink_set_data_callback(microlink_t *ml, microlink_data_cb_t cb, void *user_data);
 

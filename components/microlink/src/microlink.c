@@ -949,6 +949,35 @@ esp_err_t microlink_send(microlink_t *ml, uint32_t dest_vpn_ip,
  * Callbacks
  * ========================================================================== */
 
+/* Replace the node (WireGuard) key and persist it. The machine key and the
+ * DISCO key stay: the control plane recognises the machine, and the node key
+ * is the part that expires. Called from the coord task when the control plane
+ * reports the node key as expired (RegisterResponse.NodeKeyExpired). */
+void ml_rotate_node_key(microlink_t *ml) {
+    generate_keypair(ml->wg_private_key, ml->wg_public_key);
+    ESP_LOGW(TAG, "Generated a new node key (nodekey:%02x%02x%02x%02x...)",
+             ml->wg_public_key[0], ml->wg_public_key[1], ml->wg_public_key[2], ml->wg_public_key[3]);
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) {
+        /* Same as at boot: the key works, it just does not survive a reboot. */
+        ESP_LOGW(TAG, "NVS open failed (%d), the new node key is not persisted", err);
+        return;
+    }
+    nvs_set_blob(nvs, NVS_KEY_WG_PRI, ml->wg_private_key, 32);
+    nvs_set_blob(nvs, NVS_KEY_WG_PUB, ml->wg_public_key, 32);
+    nvs_commit(nvs);
+    nvs_close(nvs);
+}
+
+void microlink_set_restart_callback(microlink_t *ml, microlink_restart_cb_t cb, void *user_data) {
+    if (ml) { ml->restart_cb = cb; ml->restart_cb_data = user_data; }
+}
+
+bool microlink_restart_requested(const microlink_t *ml) {
+    return ml != NULL && ml->restart_requested;
+}
+
 void microlink_set_state_callback(microlink_t *ml, microlink_state_cb_t cb, void *user_data) {
     if (ml) { ml->state_cb = cb; ml->state_cb_data = user_data; }
 }

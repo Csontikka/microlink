@@ -750,7 +750,18 @@ struct microlink_s {
 
     /* Key expiry (parsed from MapResponse self-node) */
     int64_t key_expiry_epoch;       /* Unix epoch seconds, 0 = no expiry */
-    bool key_expired;               /* true if Node.Expired == true */
+    bool key_expired;               /* Node.Expired, or KeyExpiry passed by the control plane's clock */
+    /* MapResponse.ControlTime and when it arrived: the control plane's clock,
+     * advanced with our uptime, so that KeyExpiry can be compared without
+     * relying on SNTP. 0 = none received yet. */
+    int64_t control_time_epoch;
+    uint64_t control_time_rx_ms;
+    uint64_t expiry_reregister_ms;  /* last re-registration started because of an expired key */
+    /* The node key was replaced while the WireGuard interface was up: the
+     * application has to restart the instance (microlink_restart_requested). */
+    volatile bool restart_requested;
+    microlink_restart_cb_t restart_cb;
+    void *restart_cb_data;
 
     /* Resolved timing (set during init from config, 0 = default) */
     uint32_t t_disco_heartbeat_ms;
@@ -827,6 +838,7 @@ void ml_derp_free_saved_session(microlink_t *ml);
  * vTaskDelete(NULL): after it returns the task must not touch ml again,
  * because microlink_stop() may already be tearing the instance down. */
 void ml_task_exiting(microlink_t *ml);
+void ml_rotate_node_key(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
 

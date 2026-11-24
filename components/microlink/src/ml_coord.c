@@ -1698,14 +1698,32 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         cJSON *exp_j = cJSON_GetObjectItem(resp_json, "NodeKeyExpired");
         if (exp_j && cJSON_IsTrue(exp_j)) {
             /* The reference regenerates the node key and re-registers
-             * automatically here (direct.go:890-897 returns regen=true). We do
-             * not implement automatic regeneration, so this is fatal and needs
-             * operator action - a microlink divergence, not reference behaviour. */
-            ESP_LOGE(TAG, "RegisterResponse.NodeKeyExpired - this node key is no "
-                          "longer accepted. microlink does not regenerate keys "
-                          "automatically: run microlink_factory_reset + reboot.");
+             * (direct.go, regen=true). Same here: the auth key from the config
+             * is still at hand, so the new key is registered with it on the
+             * next attempt. A reusable key, or a single-use key that is still
+             * unused, gets the device back; an exhausted one fails that
+             * attempt with RegisterResponse.Error, which is the right message
+             * then. This used to be fatal ("run factory reset"), and the same
+             * expired key was offered again on every retry. The key is only
+             * replaced here, on the control plane's own word. */
             cJSON_Delete(resp_json);
-            return -1;
+            if (ml->restart_requested) return -1;   /* already replaced, the restart is pending */
+            ml_rotate_node_key(ml);
+            ml->key_expired = false;
+            ml->key_expiry_epoch = 0;
+            if (ml->wg_netif != NULL) {
+                /* The WireGuard interface and the relay session hold the old
+                 * key and cannot be re-keyed in place: the application
+                 * restarts the instance, which then loads the new key. */
+                ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired; "
+                              "a new one is saved, the instance has to be restarted");
+                ml->restart_requested = true;
+                if (ml->restart_cb) ml->restart_cb(ml, ml->restart_cb_data);
+                return -1;
+            }
+            ESP_LOGW(TAG, "RegisterResponse.NodeKeyExpired - the node key expired; "
+                          "registering a new one with the auth key");
+            return -1;   /* -> COORD_RECONNECTING -> register again */
         }
 
         cJSON *url_j = cJSON_GetObjectItem(resp_json, "AuthURL");
@@ -2327,6 +2345,71 @@ static int add_endpoints_to_json(microlink_t *ml, cJSON *root) {
         ESP_LOGI(TAG, "MapRequest includes %d endpoint(s)", count);
     }
     return count;
+}
+
+/* ISO 8601 "YYYY-MM-DDTHH:MM:SS[.frac]Z" -> Unix epoch seconds (no leap
+ * seconds). Range-checked: the arithmetic loops over the years and indexes a
+ * month table with these values. A key that does not expire is sent as year
+ * 1, which is out of range: false. */
+static bool iso8601_to_epoch(const char *str, int64_t *out) {
+    int yr, mo, dy, hr, mn, sc;
+    if (!str || sscanf(str, "%d-%d-%dT%d:%d:%d", &yr, &mo, &dy, &hr, &mn, &sc) < 6) return false;
+    if (yr < 1970 || yr > 2200 || mo < 1 || mo > 12 || dy < 1 || dy > 31 ||
+        hr < 0 || hr > 23 || mn < 0 || mn > 59 || sc < 0 || sc > 60) return false;
+    int64_t days = 0;
+    for (int y = 1970; y < yr; y++)
+        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
+    static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
+    for (int m = 1; m < mo; m++) {
+        days += mdays[m];
+        if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
+    }
+    days += dy - 1;
+    *out = days * 86400 + hr * 3600 + mn * 60 + sc;
+    return true;
+}
+
+/* The control plane's clock, advanced from the last ControlTime received; 0 if none yet. */
+static int64_t control_now(const microlink_t *ml) {
+    if (ml->control_time_epoch == 0) return 0;
+    return ml->control_time_epoch + (int64_t)((ml_get_time_ms() - ml->control_time_rx_ms) / 1000);
+}
+
+/* Has our node key expired: the control plane said so (Node.Expired), or
+ * KeyExpiry has passed by the control plane's clock. The reference client
+ * computes it the same way; the flag is not pushed when the time passes. */
+static bool node_key_expired_now(const microlink_t *ml) {
+    int64_t cnow = control_now(ml);
+    return ml->key_expired || (ml->key_expiry_epoch > 0 && cnow > 0 && cnow >= ml->key_expiry_epoch);
+}
+
+/* MapResponse.ControlTime and our Node's KeyExpiry / Expired, from the
+ * initial map and from stream updates alike (an expiry set through the admin
+ * console arrives on the stream). */
+static void self_node_expiry(microlink_t *ml, cJSON *resp, cJSON *node) {
+    int64_t epoch;
+    cJSON *ct = cJSON_GetObjectItem(resp, "ControlTime");
+    if (ct && cJSON_IsString(ct) && iso8601_to_epoch(ct->valuestring, &epoch)) {
+        ml->control_time_epoch = epoch;
+        ml->control_time_rx_ms = ml_get_time_ms();
+    }
+    if (!node) return;
+    /* Node is always sent whole, and a key without expiry has no KeyExpiry
+     * field at all (omitzero), or year 1: both mean 0. Keeping the old value
+     * when the field is missing made a node that had been expired and then
+     * authorised again register once a minute for ever. */
+    cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
+    const char *ks = (key_expiry && cJSON_IsString(key_expiry)) ? key_expiry->valuestring : NULL;
+    if (!iso8601_to_epoch(ks, &epoch)) epoch = 0;   /* no expiry */
+    if (epoch != ml->key_expiry_epoch) {
+        ml->key_expiry_epoch = epoch;
+        ESP_LOGI(TAG, "Key expiry: %s (epoch %lld, control clock %lld)", ks ? ks : "none",
+                 (long long)epoch, (long long)control_now(ml));
+    }
+    cJSON *expired = cJSON_GetObjectItem(node, "Expired");
+    bool flag = expired && cJSON_IsTrue(expired);
+    if (flag && !ml->key_expired) ESP_LOGW(TAG, "Node key is EXPIRED (Node.Expired)");
+    ml->key_expired = flag;
 }
 
 /* Parse the DERPMap (regions + nodes) out of a MapResponse and refresh the
@@ -3031,45 +3114,8 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
                 ESP_LOGI(TAG, "Our WG pubkey (local):  nodekey:%.32s...", our_hex);
             }
 
-            /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
-            cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
-            if (key_expiry && key_expiry->valuestring) {
-                int yr, mo, dy, hr, mn, sc;
-                /* Range-checked: the epoch arithmetic below loops over the years
-                 * and indexes a month table with these values. A key that does
-                 * not expire is sent as year 1, which is out of range and
-                 * leaves 0 = no expiry (it used to come out negative). */
-                ml->key_expiry_epoch = 0;
-                if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
-                           &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
-                    yr >= 1970 && yr <= 2200 && mo >= 1 && mo <= 12 && dy >= 1 && dy <= 31 &&
-                    hr >= 0 && hr <= 23 && mn >= 0 && mn <= 59 && sc >= 0 && sc <= 60) {
-                    /* Simple epoch calculation (approximate, no leap second) */
-                    /* Days from year 1970 */
-                    int64_t days = 0;
-                    for (int y = 1970; y < yr; y++) {
-                        days += (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 366 : 365;
-                    }
-                    static const int mdays[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-                    for (int m = 1; m < mo; m++) {
-                        days += mdays[m];
-                        if (m == 2 && (yr % 4 == 0 && (yr % 100 != 0 || yr % 400 == 0))) days++;
-                    }
-                    days += dy - 1;
-                    ml->key_expiry_epoch = days * 86400 + hr * 3600 + mn * 60 + sc;
-                    ESP_LOGI(TAG, "Key expiry: %s (epoch: %lld)", key_expiry->valuestring,
-                             (long long)ml->key_expiry_epoch);
-                }
-            }
-
-            /* Check Expired flag */
-            cJSON *expired = cJSON_GetObjectItem(node, "Expired");
-            if (expired && cJSON_IsTrue(expired)) {
-                ml->key_expired = true;
-                ESP_LOGW(TAG, "Node key is EXPIRED — re-registration needed");
-            } else {
-                ml->key_expired = false;
-            }
+            /* ControlTime, KeyExpiry and the Expired flag */
+            self_node_expiry(ml, map_json, node);
         }
     }
 
@@ -3286,6 +3332,7 @@ static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
 
     /* Update VPN IP if present */
     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
+    self_node_expiry(ml, update_json, node);
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && cJSON_GetArraySize(addresses) > 0) {
@@ -4076,25 +4123,23 @@ void ml_coord_task(void *arg) {
                     last_derp_keepalive_ms = now;
                 }
 
-                /* Key expiry check (every 60s) — re-register if expired */
-                if (ml->key_expiry_epoch > 0 || ml->key_expired) {
-                    static uint64_t last_expiry_check_ms = 0;
-                    if (now - last_expiry_check_ms > 60000) {
-                        last_expiry_check_ms = now;
-                        if (ml->key_expired) {
-                            if (ml->config.auth_key) {
-                                ESP_LOGW(TAG, "Key expired, re-registering with auth_key...");
-                                state = COORD_RECONNECTING;
-                                break;
-                            } else {
-                                ESP_LOGE(TAG, "Key expired but no auth_key — manual re-provisioning needed!");
-                            }
-                        }
-                        /* Warn 1 hour before expiry (rough uptime-based check) */
-                        /* Note: key_expiry_epoch is absolute Unix time, we compare with
-                         * approximate boot-relative time. For accurate check we'd need
-                         * SNTP, but this catches the Expired flag from the server. */
+                /* Key expiry: noticed from the Expired flag or from KeyExpiry
+                 * against the control plane's clock, and answered with a
+                 * re-registration (at most once a minute). The control plane
+                 * then either accepts it or reports NodeKeyExpired, and only
+                 * that replaces the key. Without this the instance sat
+                 * "connected" with its peers already gone until the control
+                 * plane dropped the map session. */
+                if (!ml->restart_requested && node_key_expired_now(ml) &&
+                    (ml->expiry_reregister_ms == 0 || now - ml->expiry_reregister_ms > 60000)) {
+                    ml->expiry_reregister_ms = now;
+                    if (ml->config.auth_key) {
+                        ESP_LOGW(TAG, "Node key expired (%s) - registering again",
+                                 ml->key_expired ? "Node.Expired" : "KeyExpiry reached by the control clock");
+                        state = COORD_RECONNECTING;
+                        break;
                     }
+                    ESP_LOGE(TAG, "Node key expired and no auth key is configured - re-provisioning needed");
                 }
 
                 /* Send HTTP/2 PING every 5 seconds to keep control plane alive.
