@@ -830,9 +830,11 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
      * while our default is a public Tailscale region. Dialing the hardcoded
      * public fallback would connect us to infrastructure none of our peers
      * use, so pick the map's first usable region instead and make it home
-     * (peers on such tailnets live in that region too). */
-    if (!region_in_map && ml->derp_region_count > 0) {
+     * (peers on such tailnets live in that region too). A region the control
+     * plane marks Avoid is taken only when the map has no other one. */
+    for (int pass = 0; pass < 2 && !region_in_map && ml->derp_region_count > 0; pass++) {
         for (int i = 0; i < ml->derp_region_count && !region_in_map; i++) {
+            if (pass == 0 && ml->derp_regions[i].avoid) continue;
             for (int j = 0; j < ml->derp_regions[i].node_count; j++) {
                 if (!ml->derp_regions[i].nodes[j].stun_only &&
                     ml->derp_regions[i].nodes[j].hostname[0]) {

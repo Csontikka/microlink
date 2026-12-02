@@ -190,6 +190,18 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->derp_region_default = ml->config.preferred_derp_region
                               ? ml->config.preferred_derp_region
                               : ML_DERP_REGION;
+    /* A configured region is the home region from the start. Left at 0 the
+     * first netmap filled it in - with the control plane's echo of the
+     * PreferredDERP an earlier boot had sent (Node.HomeDERP), or with the
+     * built-in ML_DERP_REGION when there was no echo - so a configured region
+     * never took effect: the "boot default" assignment after the DERPMap
+     * always found the home region already set.
+     * The same with the netcheck override off and nothing configured: the
+     * home region is the built-in default, not the echo - which is whatever
+     * an earlier boot with the override on had measured. */
+    if (ml->config.preferred_derp_region || !ml->config.netcheck_override_enabled) {
+        ml->derp_home_region = ml->derp_region_default;
+    }
 
     ml->state = ML_STATE_IDLE;
     ml->register_user_id = -1;        /* "no RegisterResponse yet" */
