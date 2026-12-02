@@ -781,7 +781,8 @@ void ml_derp_rx_task(void *arg) {
 }
 
 /* ============================================================================
- * DERP Connection Management (called from coord task)
+ * DERP Connection Management (ml_derp_connect runs on the DERP I/O task;
+ * derp_home_region and netinfo_dirty are written there and on the coord task)
  * ========================================================================== */
 
 /* Drop the saved TLS session (see ml_derp_conn_t). Safe to call when none. */
@@ -843,9 +844,23 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
                     if (ml->derp_regions[i].nodes[j].derp_port > 0) {
                         derp_port = ml->derp_regions[i].nodes[j].derp_port;
                     }
-                    ESP_LOGW(TAG, "Home DERP region %u not in DERPMap — using region %u (%s)",
-                             ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                    /* A warning when the user asked for this region; with the
+                     * built-in default (every self-hosted tailnet without
+                     * that region) it is the expected outcome. */
+                    if (ml->config.preferred_derp_region) {
+                        ESP_LOGW(TAG, "Home DERP region %u not in DERPMap — using region %u (%s)",
+                                 ml->derp_home_region, ml->derp_regions[i].region_id, derp_host);
+                    } else {
+                        ESP_LOGI(TAG, "Home DERP region %u%s not in DERPMap — using region %u (%s)",
+                                 ml->derp_home_region,
+                                 ml->derp_home_region == ML_DERP_REGION ? " (built-in default)" : "",
+                                 ml->derp_regions[i].region_id, derp_host);
+                    }
                     ml->derp_home_region = ml->derp_regions[i].region_id;
+                    /* Peers look the node up in the region it announces: send
+                     * the new one with the next Hostinfo instead of waiting
+                     * for an endpoint change to carry it. */
+                    ml->netinfo_dirty = true;
                     region_in_map = true;
                     break;
                 }
