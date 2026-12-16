@@ -2546,10 +2546,12 @@ void ml_wg_mgr_task(void *arg) {
          * was busy. 2026-05-27. Bounded like the first drain, with its own
          * window so the slow periodic work above cannot starve it (#46). */
         budget_start_ms = ml_get_time_ms();
-        for (int n = 0; n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
-                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; n++) {
+        int wg_n = 0;
+        for (; wg_n < WG_MGR_WG_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS) &&
+                        xQueueReceive(ml->wg_rx_queue, &wg_pkt, 0) == pdTRUE; wg_n++) {
             process_wg_packet(ml, &wg_pkt);
         }
+        bool wg_capped = wg_n >= WG_MGR_WG_BURST || !WG_MGR_BUDGET_LEFT(WG_MGR_WG_BUDGET_MS);
 
         /* Throughput-collapse diag: full state snapshot every 10 s. */
         if (now - last_snapshot_ms >= 10000) {
@@ -2568,11 +2570,18 @@ void ml_wg_mgr_task(void *arg) {
             last_snapshot_ms = now;
         }
 
-        /* Yield - 10ms loop rate for minimum packet processing latency.
-         * Each wake is cheap: queue check + event bits check, no crypto.
-         * This sleep is what hands the core to lower-priority tasks; the
-         * budgets above guarantee it is reached every iteration (#46). */
-        vTaskDelay(pdMS_TO_TICKS(10));
+        /* Wait for the next WireGuard packet, at most 10 ms (the old fixed
+         * loop rate, which still paces the periodic work above). A fixed 10 ms
+         * sleep held every received packet for ~12 ms on average, and acks for
+         * uploads ~50 ms, which throttled TCP through the tunnel. If the drains
+         * above stopped on their burst/time budget with packets still queued,
+         * sleep one tick instead: that sleep is what hands the core to
+         * lower-priority tasks, and the budgets guarantee it is reached (#46). */
+        if (wg_capped) {
+            vTaskDelay(1);
+        } else {
+            xQueuePeek(ml->wg_rx_queue, &wg_pkt, pdMS_TO_TICKS(10));
+        }
     }
     #undef WG_MGR_BUDGET_LEFT
 
