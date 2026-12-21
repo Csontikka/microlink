@@ -88,6 +88,13 @@ void wireguard_tai64n_now(uint8_t *output);
 // fallback used by microlink when the clock has not yet synced.
 void wireguard_set_tai64n_base_seconds(uint64_t base_seconds);
 
+// Working memory for the ML-KEM step of the hybrid handshake: blocks of up to
+// about 9 KB, at most 14336 bytes held at a time, 32-byte aligned, released
+// before the handshake function returns. NULL on failure is handled (the
+// handshake attempt is dropped). Prefer external RAM where there is any.
+void *wireguard_scratch_alloc(size_t size);
+void wireguard_scratch_free(void *ptr);
+
 // Is the system under load - i.e. should we generate cookie reply message in response to initiation messages
 bool wireguard_is_under_load();
 

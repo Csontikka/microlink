@@ -91,6 +91,14 @@ typedef struct {
     bool netcheck_override_enabled;
     uint32_t netcheck_override_threshold_ms;
 
+    /* Hybrid post-quantum WireGuard handshake (X25519 + ML-KEM-768, Tailscale
+     * 1.106). Off by default. When on, the hybrid handshake is used with every
+     * peer whose netmap entry says it supports it (capability version >= 152
+     * and no disable-hybrid-handshakes capability), and the classical one with
+     * all others. The two ends decide from the netmap alone and there is no
+     * fallback on the wire, exactly as in the official client. */
+    bool pq_hybrid_enabled;
+
     /* User-selected default DERP region. The control plane does NOT compute
      * its own suggestion (Tailscale Go-style: control plane just echoes
      * whatever PreferredDERP the client sent). 0 = unset → ML_DERP_REGION

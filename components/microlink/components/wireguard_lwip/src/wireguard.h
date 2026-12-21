@@ -45,6 +45,8 @@
 
 // Platform-specific functions that need to be implemented per-platform
 #include "wireguard-platform.h"
+// ML-KEM-768 of the hybrid handshake
+#include "wg_kem.h"
 
 // tai64n contains 64-bit seconds and 32-bit nano offset (12 bytes)
 #define WIREGUARD_TAI64N_LEN		(12)
@@ -131,6 +133,11 @@ struct wireguard_handshake {
 	uint8_t remote_ephemeral[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t hash[WIREGUARD_HASH_LEN];
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
+	// Hybrid handshake (see wireguard_peer.hybrid): the kind this handshake runs as,
+	// and as the initiator the seed of the ML-KEM key pair whose encapsulation key
+	// went out in the initiation; the response is decapsulated with it.
+	bool hybrid;
+	uint8_t kem_seed[WG_KEM_SEED_LEN];
 };
 
 struct wireguard_allowed_ip {
@@ -156,6 +163,13 @@ struct wireguard_peer {
 
 	uint8_t public_key[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
+
+	// Which handshake this peer speaks: false = Noise_IKpsk2 (WireGuard), true =
+	// Noise_IKhfs+psk2_25519+MLKEM768 (Tailscale 1.106, capability version 152).
+	// Both ends must agree, there is no fallback on the wire: an initiation or
+	// response of the other kind is dropped, as in tailscale/wireguard-go. A change
+	// takes effect with the next handshake; running sessions are not touched.
+	bool hybrid;
 
 	// Precomputed DH(Sprivi,Spubr) with device private key, and peer public key
 	uint8_t public_key_dh[WIREGUARD_PUBLIC_KEY_LEN];
@@ -255,6 +269,19 @@ struct wireguard_device {
 #define MESSAGE_HANDSHAKE_RESPONSE		2
 #define MESSAGE_COOKIE_REPLY			3
 #define MESSAGE_TRANSPORT_DATA			4
+// Not on the wire: what wireguard_get_message_type() returns for the long forms of
+// type 1 and 2. The receiver tells them apart by the length alone.
+#define MESSAGE_HYBRID_INITIATION		5
+#define MESSAGE_HYBRID_RESPONSE			6
+
+// Bit 31 of the little-endian type word (the top bit of reserved[2]) marks a
+// retransmitted handshake message. tailscale/wireguard-go sets it on hybrid
+// messages only; the responder copies it into the response. It is covered by mac1
+// but not by the handshake hash: a routing hint, nothing to base a decision on.
+#define WIREGUARD_HANDSHAKE_RETRY_FLAG	(0x80)
+
+#define WIREGUARD_ENC_KEM_PUBLIC_LEN	(WG_KEM_PUBLIC_LEN + WIREGUARD_AUTHTAG_LEN)
+#define WIREGUARD_ENC_KEM_CIPHERTEXT_LEN	(WG_KEM_CIPHERTEXT_LEN + WIREGUARD_AUTHTAG_LEN)
 
 
 // 5.4.2 First Message: Initiator to Responder
@@ -276,6 +303,32 @@ struct message_handshake_response {
 	uint32_t sender;
 	uint32_t receiver;
 	uint8_t ephemeral[32];
+	uint8_t enc_empty[0 + WIREGUARD_AUTHTAG_LEN];
+	uint8_t mac1[WIREGUARD_COOKIE_LEN];
+	uint8_t mac2[WIREGUARD_COOKIE_LEN];
+} __attribute__ ((__packed__));
+
+// The hybrid forms: the initiator's ML-KEM-768 encapsulation key, and the responder's
+// ciphertext for it, each AEAD-sealed right after the ephemeral key (1348 / 1196 bytes).
+struct message_hybrid_initiation {
+	uint8_t type;
+	uint8_t reserved[3];
+	uint32_t sender;
+	uint8_t ephemeral[32];
+	uint8_t enc_kem_public[WIREGUARD_ENC_KEM_PUBLIC_LEN];
+	uint8_t enc_static[32 + WIREGUARD_AUTHTAG_LEN];
+	uint8_t enc_timestamp[WIREGUARD_TAI64N_LEN + WIREGUARD_AUTHTAG_LEN];
+	uint8_t mac1[WIREGUARD_COOKIE_LEN];
+	uint8_t mac2[WIREGUARD_COOKIE_LEN];
+} __attribute__ ((__packed__));
+
+struct message_hybrid_response {
+	uint8_t type;
+	uint8_t reserved[3];
+	uint32_t sender;
+	uint32_t receiver;
+	uint8_t ephemeral[32];
+	uint8_t enc_kem_ciphertext[WIREGUARD_ENC_KEM_CIPHERTEXT_LEN];
 	uint8_t enc_empty[0 + WIREGUARD_AUTHTAG_LEN];
 	uint8_t mac1[WIREGUARD_COOKIE_LEN];
 	uint8_t mac2[WIREGUARD_COOKIE_LEN];
@@ -330,6 +383,8 @@ struct wireguard_keypair *get_peer_keypair_for_idx(struct wireguard_peer *peer, 
 bool wireguard_check_replay(struct wireguard_keypair *keypair, uint64_t seq);
 
 uint8_t wireguard_get_message_type(const uint8_t *data, size_t len);
+/* The retransmission bit of a handshake message that wireguard_get_message_type() accepted. */
+bool wireguard_message_is_retry(const uint8_t *data);
 
 struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg);
 bool wireguard_process_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *src);
@@ -337,6 +392,20 @@ bool wireguard_process_cookie_message(struct wireguard_device *device, struct wi
 
 bool wireguard_create_handshake_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_initiation *dst);
 bool wireguard_create_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *dst);
+
+/* The hybrid counterparts. Each fails when the peer (or the pending handshake) is of the
+ * other kind, and when the scratch memory for the ML-KEM step cannot be had. `retry`
+ * sets the retransmission bit. */
+// On success *kem_public is the initiator's ML-KEM encapsulation key (scratch memory): pass it
+// to wireguard_create_hybrid_response(), then release it with wireguard_kem_public_free().
+// On failure *kem_public is NULL.
+struct wireguard_peer *wireguard_process_hybrid_initiation(struct wireguard_device *device, struct message_hybrid_initiation *msg, uint8_t **kem_public);
+bool wireguard_process_hybrid_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_response *src);
+bool wireguard_create_hybrid_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_initiation *dst, bool retry);
+bool wireguard_create_hybrid_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_response *dst, bool retry, const uint8_t *kem_public);
+/* Frees what a hybrid handshake may have left with the device; call before the device goes away. */
+void wireguard_kem_public_free(uint8_t *kem_public);
+
 void wireguard_create_cookie_reply(struct wireguard_device *device, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length);
 
 

@@ -178,7 +178,8 @@ static bool noise_aead_decrypt(const uint8_t *key, uint64_t nonce,
 
 void ml_noise_init(ml_noise_state_t *state,
                     const uint8_t *local_private, const uint8_t *local_public,
-                    const uint8_t *remote_public) {
+                    const uint8_t *remote_public,
+                   uint16_t protocol_ver) {
     memset(state, 0, sizeof(*state));
 
     /* Copy keys */
@@ -199,10 +200,11 @@ void ml_noise_init(ml_noise_state_t *state,
     memcpy(state->ck, state->h, 32);
 
     /* Mix in Tailscale prologue */
+    state->protocol_ver = protocol_ver;
     char prologue[64];
     int prologue_len = snprintf(prologue, sizeof(prologue),
                                 "Tailscale Control Protocol v%d",
-                                ML_CTRL_PROTOCOL_VER);
+                                (int)protocol_ver);
     noise_mix_hash(state->h, (const uint8_t *)prologue, prologue_len);
 
     /* IK pattern: mix in responder's static public key */
@@ -217,7 +219,7 @@ void ml_noise_init(ml_noise_state_t *state,
 
     state->handshake_complete = false;
 
-    ESP_LOGI(TAG, "Noise IK initialized (protocol v%d)", ML_CTRL_PROTOCOL_VER);
+    ESP_LOGI(TAG, "Noise IK initialized (protocol v%d)", (int)protocol_ver);
 }
 
 /**
@@ -231,8 +233,8 @@ esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out
     size_t pos = 0;
 
     /* Header: version(2) + type(1) + payload_length(2) = 5 bytes */
-    out[pos++] = (ML_CTRL_PROTOCOL_VER >> 8) & 0xFF;  /* version high */
-    out[pos++] = ML_CTRL_PROTOCOL_VER & 0xFF;          /* version low (131 = 0x83) */
+    out[pos++] = (state->protocol_ver >> 8) & 0xFF;  /* version high */
+    out[pos++] = state->protocol_ver & 0xFF;          /* version low (131 = 0x83) */
     out[pos++] = 0x01;  /* type: initiator */
     out[pos++] = 0x00;
     out[pos++] = 0x60;  /* length = 96 */

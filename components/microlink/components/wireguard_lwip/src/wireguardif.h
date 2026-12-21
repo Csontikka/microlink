@@ -69,6 +69,9 @@ struct wireguardif_peer {
 	ip_addr_t endpoint_ip;
 	u16_t endport_port;
 	u16_t keep_alive;
+	// The hybrid (ML-KEM-768) handshake of Tailscale 1.106 instead of the WireGuard one.
+	// Only for a peer known to speak it (capability version >= 152): there is no fallback.
+	bool hybrid;
 };
 
 #define WIREGUARDIF_INVALID_INDEX (0xFF)
@@ -140,6 +143,11 @@ err_t wireguardif_set_upstream_netif(struct netif *wg_netif,
 
 // Try and connect to the given peer
 err_t wireguardif_connect(struct netif *netif, u8_t peer_index);
+
+// Switch a peer between the WireGuard and the hybrid handshake. Takes effect with the
+// next handshake; the running session is kept until it is rekeyed. Call it in the same
+// context as the other wireguardif_* functions that touch a peer.
+err_t wireguardif_set_peer_hybrid(struct netif *netif, u8_t peer_index, bool hybrid);
 
 // Stop trying to connect to the given peer
 err_t wireguardif_disconnect(struct netif *netif, u8_t peer_index);

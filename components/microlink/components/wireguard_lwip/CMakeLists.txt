@@ -4,6 +4,7 @@ idf_component_register(
         "src/wireguardif.c"
         "src/crypto.c"
         "src/wireguard-platform-esp32.c"
+        "src/wg_kem.c"
         "src/crypto/refc/blake2s.c"
         "src/crypto/refc/chacha20.c"
         "src/crypto/refc/chacha20_xtensa.S"
@@ -26,4 +27,11 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
 set_source_files_properties(
     src/crypto/refc/x25519.c
     PROPERTIES COMPILE_FLAGS "-Wno-stringop-overread"
+)
+
+# wg_kem.c is the single translation unit of the vendored mlkem-native (src/crypto/mlkem,
+# ML-KEM-768 for the hybrid handshake). Its API is static here and only part of it is used.
+set_source_files_properties(
+    src/wg_kem.c
+    PROPERTIES COMPILE_FLAGS "-Wno-unused-function"
 )

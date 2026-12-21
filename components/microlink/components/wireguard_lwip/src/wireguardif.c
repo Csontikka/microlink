@@ -114,6 +114,7 @@ static bool wg_dev_set(struct netif *netif, struct wireguard_device *device) {
 	wg_netifs[free_slot].netif = netif;
 	return true;
 }
+static void wg_handshake_note(bool hybrid, const char *what, int64_t t0_us);
 
 static const char *TAG = "wg";
 
@@ -691,11 +692,16 @@ static void wireguardif_send_keepalive(struct wireguard_device *device, struct w
 	wireguardif_output_to_peer(device->netif, NULL, NULL, peer);
 }
 
-static void wireguardif_process_response_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *response, const ip_addr_t *addr, u16_t port) {
+static void wireguardif_process_response_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *response, bool hybrid, const ip_addr_t *addr, u16_t port) {
 	WG_DEBUG("[WG] Processing handshake response from %s:%u\n",
 		ip_addr_isany(addr) ? "DERP" : ipaddr_ntoa(addr), port);
 
-	if (wireguard_process_handshake_response(device, peer, response) && wireguard_start_session(peer, true)) {
+	int64_t t0 = esp_timer_get_time();
+	bool ok = hybrid
+		? wireguard_process_hybrid_response(device, peer, (struct message_hybrid_response *)response)
+		: wireguard_process_handshake_response(device, peer, response);
+	wg_handshake_note(hybrid, "process response", t0);
+	if (ok && wireguard_start_session(peer, true)) {
 		// Packet is good — identify the peer
 		uint8_t wg_idx = wireguard_peer_index(device, peer);
 		ESP_LOGI(TAG, "[WG] *** HANDSHAKE COMPLETE! wg_idx=%u key=%02x%02x%02x%02x "
@@ -718,7 +724,8 @@ static void wireguardif_process_response_message(struct wireguard_device *device
 		ESP_LOGI(TAG, "[WG] *** WIREGUARD SESSION ESTABLISHED wg_idx=%u ***", wg_idx);
 	} else {
 		// Packet bad
-		ESP_LOGW(TAG, "[WG] Handshake response INVALID (crypto failed)");
+		ESP_LOGW(TAG, "[WG] Handshake response INVALID (crypto failed%s)",
+			(hybrid != peer->hybrid) ? ", not the handshake kind configured for this peer" : "");
 	}
 }
 
@@ -911,25 +918,34 @@ static void wireguardif_process_data_message(struct wireguard_device *device, st
 	}
 }
 
-static struct pbuf *wireguardif_initiate_handshake(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_initiation *msg, err_t *error) {
-	struct pbuf *pbuf = NULL;
+// A handshake step costs milliseconds, and the hybrid one (ML-KEM-768) kilobytes of stack,
+// on whichever task runs it; this shows both, per step, when the log level is INFO.
+static void wg_handshake_note(bool hybrid, const char *what, int64_t t0_us) {
+	ESP_LOGI(TAG, "[WG] %s %s: %ld us, task %s, stack free %u", hybrid ? "hybrid" : "classical", what, (long)(esp_timer_get_time() - t0_us),
+		pcTaskGetName(NULL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+}
+
+// The initiation for this peer, of the kind the peer is configured for, built in place in
+// a contiguous pbuf: the hybrid form is 1348 bytes and must not sit on the caller's stack
+// (the tcpip thread and wg_mgr both run this).
+static struct pbuf *wireguardif_initiate_handshake(struct wireguard_device *device, struct wireguard_peer *peer, bool retry, err_t *error) {
+	bool hybrid = peer->hybrid;
+	u16_t len = hybrid ? sizeof(struct message_hybrid_initiation) : sizeof(struct message_handshake_initiation);
 	err_t err = ERR_OK;
-	if (wireguard_create_handshake_initiation(device, peer, msg)) {
-		// Send this packet out!
-		pbuf = pbuf_alloc(PBUF_TRANSPORT, sizeof(struct message_handshake_initiation), PBUF_RAM);
-		if (pbuf) {
-			err = pbuf_take(pbuf, msg, sizeof(struct message_handshake_initiation));
-			if (err == ERR_OK) {
-				// OK!
-			} else {
-				pbuf_free(pbuf);
-				pbuf = NULL;
-			}
-		} else {
-			err = ERR_MEM;
+	struct pbuf *pbuf = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+	if (pbuf) {
+		int64_t t0 = esp_timer_get_time();
+		bool ok = hybrid
+			? wireguard_create_hybrid_initiation(device, peer, (struct message_hybrid_initiation *)pbuf->payload, retry)
+			: wireguard_create_handshake_initiation(device, peer, (struct message_handshake_initiation *)pbuf->payload);
+		wg_handshake_note(hybrid, "create initiation", t0);
+		if (!ok) {
+			pbuf_free(pbuf);
+			pbuf = NULL;
+			err = ERR_ARG;
 		}
 	} else {
-		err = ERR_ARG;
+		err = ERR_MEM;
 	}
 	if (error) {
 		*error = err;
@@ -937,28 +953,28 @@ static struct pbuf *wireguardif_initiate_handshake(struct wireguard_device *devi
 	return pbuf;
 }
 
-static void wireguardif_send_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer) {
-	struct message_handshake_response packet;
-	struct pbuf *pbuf = NULL;
-	err_t err = ERR_OK;
-
-	if (wireguard_create_handshake_response(device, peer, &packet)) {
-
-		if (!wireguard_start_session(peer, false)) return;
+// Answers the initiation that was just processed for this peer, in its kind. `retry` is
+// the retransmission mark of that initiation; a hybrid response carries it back.
+static void wireguardif_send_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, bool retry, const uint8_t *kem_public) {
+	bool hybrid = peer->handshake.hybrid;
+	u16_t len = hybrid ? sizeof(struct message_hybrid_response) : sizeof(struct message_handshake_response);
+	struct pbuf *pbuf = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+	if (!pbuf) {
+		return;
+	}
+	int64_t t0 = esp_timer_get_time();
+	bool ok = hybrid
+		? wireguard_create_hybrid_response(device, peer, (struct message_hybrid_response *)pbuf->payload, retry, kem_public)
+		: wireguard_create_handshake_response(device, peer, (struct message_handshake_response *)pbuf->payload);
+	wg_handshake_note(hybrid, "create response", t0);
+	if (ok && wireguard_start_session(peer, false)) {
 		peer->handshake_attempts = 0;  // session up, reset retry counter
 		peer->last_data_tx = 0;        // heard from the peer
 
 		// Send this packet out!
-		pbuf = pbuf_alloc(PBUF_TRANSPORT, sizeof(struct message_handshake_response), PBUF_RAM);
-		if (pbuf) {
-			err = pbuf_take(pbuf, &packet, sizeof(struct message_handshake_response));
-			if (err == ERR_OK) {
-				// OK!
-				wireguardif_peer_output(device->netif, pbuf, peer);
-			}
-			pbuf_free(pbuf);
-		}
+		wireguardif_peer_output(device->netif, pbuf, peer);
 	}
+	pbuf_free(pbuf);
 }
 
 static size_t get_source_addr_port(const ip_addr_t *addr, u16_t port, uint8_t *buf, size_t buflen) {
@@ -1011,14 +1027,16 @@ static void wireguardif_send_handshake_cookie(struct wireguard_device *device, c
 	}
 }
 
-static bool wireguardif_check_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg, const ip_addr_t *addr, u16_t port) {
+// mac1 (and under load mac2) of a received initiation or response of `len` bytes; the two
+// MACs are its last 32 bytes whatever the kind. May send a cookie reply.
+static bool wireguardif_check_handshake_macs(struct wireguard_device *device, const uint8_t *data, size_t len, uint32_t sender, const ip_addr_t *addr, u16_t port) {
 	bool result = false;
-	uint8_t *data = (uint8_t *)msg;
+	const uint8_t *mac1 = data + len - (2 * WIREGUARD_COOKIE_LEN);
+	const uint8_t *mac2 = data + len - WIREGUARD_COOKIE_LEN;
 	uint8_t source_buf[18];
 	size_t source_len;
-	// We received an initiation packet check it is valid
 
-	if (wireguard_check_mac1(device, data, sizeof(struct message_handshake_initiation) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1)) {
+	if (wireguard_check_mac1(device, data, len - (2 * WIREGUARD_COOKIE_LEN), mac1)) {
 		// mac1 is valid!
 		if (!wireguard_is_under_load()) {
 			// If we aren't under load we only need mac1 to be correct
@@ -1027,45 +1045,13 @@ static bool wireguardif_check_initiation_message(struct wireguard_device *device
 			// If we are under load then check mac2
 			source_len = get_source_addr_port(addr, port, source_buf, sizeof(source_buf));
 
-			result = wireguard_check_mac2(device, data, sizeof(struct message_handshake_initiation) - (WIREGUARD_COOKIE_LEN), source_buf, source_len, msg->mac2);
+			result = wireguard_check_mac2(device, data, len - WIREGUARD_COOKIE_LEN, source_buf, source_len, mac2);
 
 			if (!result) {
 				// mac2 is invalid (cookie may have expired) or not present
 				// 5.3 Denial of Service Mitigation & Cookies
 				// If the responder receives a message with a valid msg.mac1 yet with an invalid msg.mac2, and is under load, it may respond with a cookie reply message
-				wireguardif_send_handshake_cookie(device, msg->mac1, msg->sender, addr, port);
-			}
-		}
-
-	} else {
-		// mac1 is invalid
-	}
-	return result;
-}
-
-static bool wireguardif_check_response_message(struct wireguard_device *device, struct message_handshake_response *msg, const ip_addr_t *addr, u16_t port) {
-	bool result = false;
-	uint8_t *data = (uint8_t *)msg;
-	uint8_t source_buf[18];
-	size_t source_len;
-	// We received an initiation packet check it is valid
-
-	if (wireguard_check_mac1(device, data, sizeof(struct message_handshake_response) - (2 * WIREGUARD_COOKIE_LEN), msg->mac1)) {
-		// mac1 is valid!
-		if (!wireguard_is_under_load()) {
-			// If we aren't under load we only need mac1 to be correct
-			result = true;
-		} else {
-			// If we are under load then check mac2
-			source_len = get_source_addr_port(addr, port, source_buf, sizeof(source_buf));
-
-			result = wireguard_check_mac2(device, data, sizeof(struct message_handshake_response) - (WIREGUARD_COOKIE_LEN), source_buf, source_len, msg->mac2);
-
-			if (!result) {
-				// mac2 is invalid (cookie may have expired) or not present
-				// 5.3 Denial of Service Mitigation & Cookies
-				// If the responder receives a message with a valid msg.mac1 yet with an invalid msg.mac2, and is under load, it may respond with a cookie reply message
-				wireguardif_send_handshake_cookie(device, msg->mac1, msg->sender, addr, port);
+				wireguardif_send_handshake_cookie(device, mac1, sender, addr, port);
 			}
 		}
 
@@ -1091,6 +1077,9 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 	struct message_transport_data *msg_data;
 
 	uint8_t type = wireguard_get_message_type(data, len);
+	// The long (ML-KEM) forms of the initiation and the response; sender and receiver
+	// sit at the same offsets in both forms.
+	bool hybrid = (type == MESSAGE_HYBRID_INITIATION) || (type == MESSAGE_HYBRID_RESPONSE);
 
 	// Always log incoming WG packets (critical for debugging handshake issues)
 	WG_DEBUG("[WG_RX] type=%d (%s) len=%u from %s:%u\n",
@@ -1101,15 +1090,21 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 
 	switch (type) {
 		case MESSAGE_HANDSHAKE_INITIATION:
+		case MESSAGE_HYBRID_INITIATION:
 			msg_initiation = (struct message_handshake_initiation *)data;
-			ESP_LOGI(TAG, "[WG_RX] Handshake INITIATION from peer, sender_idx=%lu",
-				(unsigned long)msg_initiation->sender);
+			ESP_LOGI(TAG, "[WG_RX] Handshake INITIATION%s from peer, sender_idx=%lu",
+				hybrid ? " (hybrid)" : "", (unsigned long)msg_initiation->sender);
 
 			// Check mac1 (and optionally mac2) are correct - note it may internally generate a cookie reply packet
-			if (wireguardif_check_initiation_message(device, msg_initiation, addr, port)) {
+			if (wireguardif_check_handshake_macs(device, data, len, msg_initiation->sender, addr, port)) {
 				ESP_LOGI(TAG, "[WG_RX] Initiation MAC check PASSED");
 
-				peer = wireguard_process_initiation_message(device, msg_initiation);
+				int64_t t0 = esp_timer_get_time();
+				uint8_t *kem_public = NULL;   // the initiator's ML-KEM key, ours until the response is built
+				peer = hybrid
+					? wireguard_process_hybrid_initiation(device, (struct message_hybrid_initiation *)data, &kem_public)
+					: wireguard_process_initiation_message(device, msg_initiation);
+				wg_handshake_note(hybrid, "process initiation", t0);
 				if (peer) {
 					ESP_LOGI(TAG, "[WG_RX] Initiation processed OK, sending response");
 					// Update the peer location
@@ -1130,7 +1125,7 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 					}
 
 					// Send back a handshake response
-					wireguardif_send_handshake_response(device, peer);
+					wireguardif_send_handshake_response(device, peer, hybrid && wireguard_message_is_retry(data), kem_public);
 
 					// Restore peer endpoint after sending
 					if (via_derp) {
@@ -1138,7 +1133,8 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 						peer->port = saved_port;
 					}
 				} else {
-					ESP_LOGW(TAG, "[WG_RX] Initiation process FAILED (bad keys/timestamp?)");
+					ESP_LOGW(TAG, "[WG_RX] Initiation%s process FAILED (bad keys/timestamp, or not the kind configured for the peer)",
+						hybrid ? " (hybrid)" : "");
 				}
 			} else {
 				ESP_LOGW(TAG, "[WG_RX] Initiation MAC check FAILED");
@@ -1146,19 +1142,20 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 			break;
 
 		case MESSAGE_HANDSHAKE_RESPONSE:
+		case MESSAGE_HYBRID_RESPONSE:
 			msg_response = (struct message_handshake_response *)data;
-			ESP_LOGI(TAG, "[WG_RX] Handshake RESPONSE! receiver_idx=%lu sender_idx=%lu",
-				(unsigned long)msg_response->receiver, (unsigned long)msg_response->sender);
+			ESP_LOGI(TAG, "[WG_RX] Handshake RESPONSE%s! receiver_idx=%lu sender_idx=%lu",
+				hybrid ? " (hybrid)" : "", (unsigned long)msg_response->receiver, (unsigned long)msg_response->sender);
 
 			// Check mac1 (and optionally mac2) are correct - note it may internally generate a cookie reply packet
-			if (wireguardif_check_response_message(device, msg_response, addr, port)) {
+			if (wireguardif_check_handshake_macs(device, data, len, msg_response->sender, addr, port)) {
 				ESP_LOGI(TAG, "[WG_RX] Response MAC check PASSED");
 
 				peer = peer_lookup_by_handshake(device, msg_response->receiver);
 				if (peer) {
 					ESP_LOGI(TAG, "[WG_RX] Peer found for handshake, processing response");
 					// Process the handshake response
-					wireguardif_process_response_message(device, peer, msg_response, addr, port);
+					wireguardif_process_response_message(device, peer, msg_response, hybrid, addr, port);
 				} else {
 					ESP_LOGW(TAG, "[WG_RX] ERROR: No peer found for receiver_idx=%lu", (unsigned long)msg_response->receiver);
 				}
@@ -1206,16 +1203,39 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 	struct wireguard_device *device = wireguardif_device(netif);
 	err_t result;
 	struct pbuf *pbuf;
-	struct message_handshake_initiation msg;
+	// A hybrid initiation that repeats an unanswered one is marked as a retransmission
+	// (wireguard-go: SendHandshakeInitiation(isRetry)); the classical form never is.
+	bool retry = peer->hybrid && (peer->handshake_attempts > 0);
 
 	WG_DEBUG("[WG_TX] Starting handshake to %s:%u\n",
 		ip_addr_isany(&peer->ip) ? "DERP" : ipaddr_ntoa(&peer->ip), peer->port);
 
-	pbuf = wireguardif_initiate_handshake(device, peer, &msg, &result);
+	pbuf = wireguardif_initiate_handshake(device, peer, retry, &result);
 	if (pbuf) {
+		// Both forms start alike and end with mac1, mac2. Read what is needed now: the
+		// copy-free send moves the pbuf's payload.
+		uint32_t sender_idx = ((struct message_handshake_initiation *)pbuf->payload)->sender;
+		memcpy(peer->handshake_mac1, (uint8_t *)pbuf->payload + pbuf->len - (2 * WIREGUARD_COOKIE_LEN), WIREGUARD_COOKIE_LEN);
+
+		// A retransmitted hybrid initiation also goes through the relay when the peer
+		// has a direct endpoint: at 1348 bytes it may simply not fit the direct path
+		// (tailscale magicsock does the same). The receiver drops the second copy as a
+		// replay. The relay copy goes first because it leaves the pbuf untouched.
+		if (retry && device->derp_output_fn && !device->force_derp_output &&
+			!ip_addr_isany(&peer->ip) && (peer->port != 0)) {
+			ip_addr_t saved_ip = peer->ip;
+			u16_t saved_port = peer->port;
+			ip_addr_set_any(false, &peer->ip);
+			peer->port = 0;
+			wireguardif_peer_output(netif, pbuf, peer);
+			peer->ip = saved_ip;
+			peer->port = saved_port;
+		}
+
 		result = wireguardif_peer_output(netif, pbuf, peer);
-		WG_HSLOG("[WG_TX] Handshake init sent, result=%d, sender_idx=%lu, to %s:%u",
-			result, (unsigned long)msg.sender,
+		WG_HSLOG("[WG_TX] Handshake init%s sent, result=%d, sender_idx=%lu, to %s:%u",
+			peer->hybrid ? (retry ? " (hybrid, retry)" : " (hybrid)") : "",
+			result, (unsigned long)sender_idx,
 			ip_addr_isany(&peer->ip) ? "DERP" : ipaddr_ntoa(&peer->ip), peer->port);
 		pbuf_free(pbuf);
 		peer->send_handshake = false;
@@ -1223,12 +1243,34 @@ static err_t wireguard_start_handshake(struct netif *netif, struct wireguard_pee
 		if (peer->handshake_attempts < 0xFF) {
 			peer->handshake_attempts++;
 		}
-		memcpy(peer->handshake_mac1, msg.mac1, WIREGUARD_COOKIE_LEN);
 		peer->handshake_mac1_valid = true;
 	} else {
-		ESP_LOGW(TAG, "[WG_TX] FAILED to create handshake initiation, result=%d", result);
+		ESP_LOGW(TAG, "[WG_TX] FAILED to create handshake initiation%s, result=%d", peer->hybrid ? " (hybrid)" : "", result);
+		// Out of memory, most likely: try again at the next retry time, not at every tick
+		peer->send_handshake = false;
+		peer->last_initiation_tx = wireguard_sys_now();
 	}
 	return result;
+}
+
+err_t wireguardif_set_peer_hybrid(struct netif *netif, u8_t peer_index, bool hybrid) {
+	struct wireguard_device *device = wireguardif_device(netif);
+	if (!device) {
+		return ERR_ARG;
+	}
+	struct wireguard_peer *peer = peer_lookup_by_peer_index(device, peer_index);
+	if (!peer) {
+		return ERR_ARG;
+	}
+	if (peer->hybrid != hybrid) {
+		peer->hybrid = hybrid;
+		// An initiation of the old kind may be on its way; its response would be
+		// dropped anyway. Start over in the new kind at the next attempt.
+		if (peer->handshake.valid && peer->handshake.initiator) {
+			wireguard_destroy_handshake(peer);
+		}
+	}
+	return ERR_OK;
 }
 
 static err_t wireguardif_lookup_peer(struct netif *netif, u8_t peer_index, struct wireguard_peer **out) {
@@ -1428,6 +1470,7 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 
 				if (wireguard_peer_init(device, peer, public_key, p->preshared_key)) {
 
+					peer->hybrid = p->hybrid;
 					peer->connect_ip = p->endpoint_ip;
 					peer->connect_port = p->endport_port;
 					peer->ip = peer->connect_ip;

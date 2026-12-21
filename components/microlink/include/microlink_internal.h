@@ -71,6 +71,9 @@ extern "C" {
 #define ML_TASK_COORD_CORE      1
 
 #define ML_TASK_WG_MGR_STACK    (8 * 1024)
+/* With the hybrid handshake on: ML-KEM-768 takes about 3 KB more of this task's stack
+ * (free minimum measured 4324 B classical, 1284 B hybrid, of the 8 KB). */
+#define ML_TASK_WG_MGR_STACK_PQ (12 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
 #define ML_TASK_WG_MGR_CORE     1
 
@@ -111,6 +114,11 @@ extern "C" {
 #define ML_CTRL_HOST            "controlplane.tailscale.com"
 #define ML_CTRL_PORT            443
 #define ML_CTRL_PROTOCOL_VER    131
+/* tailcfg.CapabilityVersion 152: "Client supports hybrid post-quantum handshakes".
+ * A peer at or above it is spoken to with the hybrid handshake (when enabled here). */
+#define ML_CAP_HYBRID_HANDSHAKE 152
+/* tailcfg/nodecap: a peer carrying this in its CapMap is spoken to classically. */
+#define ML_NODECAP_DISABLE_HYBRID "https://tailscale.com/cap/disable-hybrid-handshakes"
 
 /* Hostinfo.IPNVersion is supplied per-device via microlink_config_t.ipn_version
  * (the ESPHome `ipn_version:` option). Empty/NULL => the field is omitted, so the
@@ -316,6 +324,14 @@ typedef struct {
      * the control plane (true = peer is connected to tailnet, false = offline). */
     bool has_online;
     bool online;
+    /* Node.Cap (the peer's capability version) and whether its CapMap carries
+     * ML_NODECAP_DISABLE_HYBRID. A full node always sets both has_ flags (an
+     * absent field is 0 / an empty map); a PeersChangedPatch entry sets them
+     * only for the fields it carries. */
+    bool has_cap;
+    uint16_t cap;
+    bool has_capmap;
+    bool no_hybrid;
     /* Tailscale NodeID — int64 in the wire format. Stored so PeersChangedPatch
      * deltas (which carry only NodeID, not Key) can be matched back to the
      * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
@@ -416,6 +432,13 @@ typedef struct {
      * NVS cache until the control plane lists it: such a peer is the second
      * choice for eviction when the table is full (evict_offline_peer). */
     bool netmap_confirmed;
+    /* The peer's capability version and its disable-hybrid-handshakes capability,
+     * from the netmap; 0 / false until a netmap says otherwise (a peer restored
+     * from NVS starts classical). hybrid = the handshake kind derived from them
+     * and from config.pq_hybrid_enabled, as last given to the WireGuard layer. */
+    uint16_t cap;
+    bool no_hybrid;
+    bool hybrid;
 
     /* Tailscale NodeID — primary key for PeersChangedPatch deltas, which
      * normally carry only NodeID (Key is only sent on key rotation). 0 means
@@ -471,6 +494,8 @@ typedef struct {
     uint64_t tx_nonce;
     uint64_t rx_nonce;
     bool handshake_complete;
+    /* The capability version of this handshake: in the prologue and in the header of message 1. */
+    uint16_t protocol_ver;
 } ml_noise_state_t;
 
 /* ============================================================================
@@ -856,7 +881,8 @@ bool ml_stun_parse_response_ipv6(const uint8_t *data, size_t len,
 /* ml_noise.c */
 void ml_noise_init(ml_noise_state_t *state,
                     const uint8_t *local_private, const uint8_t *local_public,
-                    const uint8_t *remote_public);
+                    const uint8_t *remote_public,
+                   uint16_t protocol_ver);
 esp_err_t ml_noise_write_msg1(ml_noise_state_t *state, uint8_t *out, size_t *out_len);
 esp_err_t ml_noise_read_msg2(ml_noise_state_t *state, const uint8_t *msg, size_t len);
 esp_err_t ml_noise_encrypt(const uint8_t *key, uint64_t nonce,

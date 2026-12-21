@@ -272,6 +272,39 @@ static int hex_to_bytes32(const char *hex, uint8_t out[32]) {
     return 0;
 }
 
+/* The capability version this node announces (key fetch, Noise header, Register/MapRequest).
+ * 152 says "this client speaks the hybrid handshake": every 1.106+ peer then uses it with
+ * us and drops the classical one, so it is announced only while the switch is on. */
+static int ml_ctrl_protocol_ver(const microlink_t *ml)
+{
+    return ml->config.pq_hybrid_enabled ? ML_CAP_HYBRID_HANDSHAKE : ML_CTRL_PROTOCOL_VER;
+}
+
+/* Node.Cap and the disable-hybrid-handshakes entry of Node.CapMap, from a full node
+ * (full = true: an absent field means 0 / no capabilities) or from a PeersChangedPatch
+ * entry (a field that is absent, zero or null has not changed). */
+static void parse_peer_cap(const cJSON *node, ml_peer_update_t *update, bool full)
+{
+    const cJSON *cap = cJSON_GetObjectItem(node, "Cap");
+    if (cap && cJSON_IsNumber(cap) && cap->valuedouble >= 0 && cap->valuedouble <= 65535) {
+        if (full || cap->valuedouble > 0) {
+            update->has_cap = true;
+            update->cap = (uint16_t)cap->valuedouble;
+        }
+    } else if (full) {
+        update->has_cap = true;
+        update->cap = 0;
+    }
+    const cJSON *capmap = cJSON_GetObjectItem(node, "CapMap");
+    if (capmap && cJSON_IsObject(capmap)) {
+        update->has_capmap = true;
+        update->no_hybrid = cJSON_HasObjectItem(capmap, ML_NODECAP_DISABLE_HYBRID);
+    } else if (full) {
+        update->has_capmap = true;
+        update->no_hybrid = false;
+    }
+}
+
 /* Parse the /key?v=<ML_CTRL_PROTOCOL_VER> HTTP response (already NUL-terminated).
  * Skips HTTP headers, handles chunked transfer encoding, decodes the JSON
  * "publicKey":"mkey:<64 hex>" field, and hex-decodes the 32-byte Noise pubkey
@@ -337,7 +370,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
     /* ------------------------------------------------------------------ */
     if (ml->use_tls) {
         ESP_LOGI(TAG, "Fetching Noise server pubkey from https://%s:%s/key?v=%d", host, port,
-                 ML_CTRL_PROTOCOL_VER);
+                 ml_ctrl_protocol_ver(ml));
 
         const esp_tls_cfg_t cfg = {
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -374,7 +407,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
             "User-Agent: microlink\r\n"
             "Connection: close\r\n"
             "\r\n",
-            ML_CTRL_PROTOCOL_VER, host_hdr);
+            ml_ctrl_protocol_ver(ml), host_hdr);
         if (req_len <= 0 || req_len >= (int)sizeof(req)) {
             ESP_LOGE(TAG, "fetch_server_pubkey: request snprintf overflow");
             esp_tls_conn_destroy(tls);
@@ -424,7 +457,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
     int rc = -1;
 
     ESP_LOGI(TAG, "Fetching Noise server pubkey from http://%s:%s/key?v=%d", host, port,
-             ML_CTRL_PROTOCOL_VER);
+             ml_ctrl_protocol_ver(ml));
 
     if (ml_getaddrinfo(host, port, &hints, &res) != 0 || !res) {
         ESP_LOGE(TAG, "fetch_server_pubkey: DNS resolve failed for %s", host);
@@ -456,7 +489,7 @@ static int fetch_server_pubkey(microlink_t *ml, const char *host, const char *po
         "User-Agent: microlink\r\n"
         "Connection: close\r\n"
         "\r\n",
-        ML_CTRL_PROTOCOL_VER, (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host);
+        ml_ctrl_protocol_ver(ml), (ml->ctrl_host_hdr[0]) ? ml->ctrl_host_hdr : host);
     if (req_len <= 0 || req_len >= (int)sizeof(req)) goto out;
 
     if (ml_send(sock, (uint8_t *)req, req_len, 0) != req_len) {
@@ -913,7 +946,8 @@ static int do_noise_handshake(microlink_t *ml, ml_noise_state_t *noise) {
      * static public key (NULL = hardcoded Tailscale SaaS server key). */
     ml_noise_init(noise,
                    ml->machine_private_key, ml->machine_public_key,
-                   server_pubkey);
+                   server_pubkey,
+                  (uint16_t)ml_ctrl_protocol_ver(ml));
 
     /* Build Noise message 1 (101 bytes) */
     uint8_t msg1[128];
@@ -1385,7 +1419,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     /* NodeKey: "nodekey:" + hex(wg_public_key) */
     char key_hex[65];
@@ -2005,6 +2039,8 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root, bool pee
             update->online = cJSON_IsTrue(online_item);
         }
 
+        parse_peer_cap(peer, update, true);
+
         /* AllowedIPs — Tailscale's control plane lists every prefix the peer
          * is authorised to claim. We pick three categories out of it:
          *   - "0.0.0.0/0"          → peer offers exit-node (admin-approved)
@@ -2170,6 +2206,8 @@ check_removed:
                 update->has_online = true;
                 update->online = cJSON_IsTrue(online_item);
             }
+
+            parse_peer_cap(patch, update, false);
 
             ESP_LOGI(TAG, "  Patch: NodeID=%llu eps=%d derp=%d online=%s",
                      (unsigned long long)update->node_id, update->endpoint_count,
@@ -2558,7 +2596,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65];
     char key_str[80];
@@ -3064,7 +3102,7 @@ static int do_start_long_poll(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65], key_str[80];
     bytes_to_hex(ml->wg_public_key, 32, key_hex);
@@ -3147,7 +3185,7 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     cJSON *root = cJSON_CreateObject();
     if (!root) return -1;
 
-    cJSON_AddNumberToObject(root, "Version", ML_CTRL_PROTOCOL_VER);
+    cJSON_AddNumberToObject(root, "Version", ml_ctrl_protocol_ver(ml));
 
     char key_hex[65], key_str[80];
     bytes_to_hex(ml->wg_public_key, 32, key_hex);

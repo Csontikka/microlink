@@ -45,6 +45,8 @@
 // 5.4 Messages
 // Constants
 static const uint8_t CONSTRUCTION[37] __attribute__((nonstring)) = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"; // The UTF-8 string literal "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s", 37 bytes of output
+// The hybrid handshake of tailscale/wireguard-go (device/noise-protocol.go, HybridNoiseConstruction)
+static const char HYBRID_CONSTRUCTION[] = "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s";
 static const uint8_t IDENTIFIER[34] __attribute__((nonstring)) = "WireGuard v1 zx2c4 Jason@zx2c4.com"; // The UTF-8 string literal "WireGuard v1 zx2c4 Jason@zx2c4.com", 34 bytes of output
 static const uint8_t LABEL_MAC1[8] __attribute__((nonstring)) = "mac1----"; // Label-Mac1 The UTF-8 string literal "mac1----", 8 bytes of output.
 static const uint8_t LABEL_COOKIE[8] __attribute__((nonstring)) = "cookie--"; // Label-Cookie The UTF-8 string literal "cookie--", 8 bytes of output
@@ -56,6 +58,24 @@ static const uint8_t zero_key[WIREGUARD_PUBLIC_KEY_LEN] = { 0 };
 // Calculated in wireguard_init
 static uint8_t construction_hash[WIREGUARD_HASH_LEN];
 static uint8_t identifier_hash[WIREGUARD_HASH_LEN];
+static uint8_t hybrid_construction_hash[WIREGUARD_HASH_LEN];
+static uint8_t hybrid_identifier_hash[WIREGUARD_HASH_LEN];
+
+// Byte offsets inside the two handshake messages. The hybrid forms insert one field
+// after the ephemeral key, everything behind it moves by that field's length.
+#define INITIATION_LEN(hybrid)		(sizeof(struct message_handshake_initiation) + ((hybrid) ? WIREGUARD_ENC_KEM_PUBLIC_LEN : 0))
+#define RESPONSE_LEN(hybrid)		(sizeof(struct message_handshake_response) + ((hybrid) ? WIREGUARD_ENC_KEM_CIPHERTEXT_LEN : 0))
+#define OFF_SENDER					(4)
+#define OFF_INIT_EPHEMERAL			(8)
+#define OFF_INIT_KEM				(40)
+#define OFF_INIT_STATIC(hybrid)		(40 + ((hybrid) ? WIREGUARD_ENC_KEM_PUBLIC_LEN : 0))
+#define OFF_INIT_TIMESTAMP(hybrid)	(OFF_INIT_STATIC(hybrid) + 32 + WIREGUARD_AUTHTAG_LEN)
+#define OFF_RESP_RECEIVER			(8)
+#define OFF_RESP_EPHEMERAL			(12)
+#define OFF_RESP_KEM				(44)
+#define OFF_RESP_EMPTY(hybrid)		(44 + ((hybrid) ? WIREGUARD_ENC_KEM_CIPHERTEXT_LEN : 0))
+#define ENC_STATIC_LEN				(32 + WIREGUARD_AUTHTAG_LEN)
+#define ENC_TIMESTAMP_LEN			(WIREGUARD_TAI64N_LEN + WIREGUARD_AUTHTAG_LEN)
 
 
 void wireguard_init() {
@@ -69,6 +89,14 @@ void wireguard_init() {
 	wireguard_blake2s_update(&ctx, construction_hash, sizeof(construction_hash));
 	wireguard_blake2s_update(&ctx, IDENTIFIER, sizeof(IDENTIFIER));
 	wireguard_blake2s_final(&ctx, identifier_hash);
+	// The same two values for the hybrid construction
+	wireguard_blake2s_init(&ctx, WIREGUARD_HASH_LEN, NULL, 0);
+	wireguard_blake2s_update(&ctx, HYBRID_CONSTRUCTION, sizeof(HYBRID_CONSTRUCTION) - 1);
+	wireguard_blake2s_final(&ctx, hybrid_construction_hash);
+	wireguard_blake2s_init(&ctx, WIREGUARD_HASH_LEN, NULL, 0);
+	wireguard_blake2s_update(&ctx, hybrid_construction_hash, sizeof(hybrid_construction_hash));
+	wireguard_blake2s_update(&ctx, IDENTIFIER, sizeof(IDENTIFIER));
+	wireguard_blake2s_final(&ctx, hybrid_identifier_hash);
 }
 
 struct wireguard_peer *peer_alloc(struct wireguard_device *device) {
@@ -546,25 +574,34 @@ bool wireguard_start_session(struct wireguard_peer *peer, bool initiator) {
 uint8_t wireguard_get_message_type(const uint8_t *data, size_t len) {
 	uint8_t result = MESSAGE_INVALID;
 	if (len >= 4) {
-		if ((data[1] == 0) && (data[2] == 0) && (data[3] == 0)) {
+		// The type is a little-endian 32-bit word. Bit 31 is the retransmission mark of
+		// a handshake message (wireguard-go: parseTypeField); everything else must be 0.
+		// Only hybrid messages are sent with it, but like wireguard-go the parser accepts
+		// it on either form (the MACs cover it).
+		bool retry = (data[3] == WIREGUARD_HANDSHAKE_RETRY_FLAG);
+		if ((data[1] == 0) && (data[2] == 0) && ((data[3] == 0) || retry)) {
 			switch (data[0]) {
 				case MESSAGE_HANDSHAKE_INITIATION:
-					if (len == sizeof(struct message_handshake_initiation)) {
+					if (len == INITIATION_LEN(false)) {
 						result = MESSAGE_HANDSHAKE_INITIATION;
+					} else if (len == INITIATION_LEN(true)) {
+						result = MESSAGE_HYBRID_INITIATION;
 					}
 					break;
 				case MESSAGE_HANDSHAKE_RESPONSE:
-					if (len == sizeof(struct message_handshake_response)) {
+					if (len == RESPONSE_LEN(false)) {
 						result = MESSAGE_HANDSHAKE_RESPONSE;
+					} else if (len == RESPONSE_LEN(true)) {
+						result = MESSAGE_HYBRID_RESPONSE;
 					}
 					break;
 				case MESSAGE_COOKIE_REPLY:
-					if (len == sizeof(struct message_cookie_reply)) {
+					if (!retry && (len == sizeof(struct message_cookie_reply))) {
 						result = MESSAGE_COOKIE_REPLY;
 					}
 					break;
 				case MESSAGE_TRANSPORT_DATA:
-					if (len >= sizeof(struct message_transport_data) + WIREGUARD_AUTHTAG_LEN) {
+					if (!retry && (len >= sizeof(struct message_transport_data) + WIREGUARD_AUTHTAG_LEN)) {
 						result = MESSAGE_TRANSPORT_DATA;
 					}
 					break;
@@ -576,10 +613,30 @@ uint8_t wireguard_get_message_type(const uint8_t *data, size_t len) {
 	return result;
 }
 
-struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg) {
+bool wireguard_message_is_retry(const uint8_t *data) {
+	return (data[3] & WIREGUARD_HANDSHAKE_RETRY_FLAG) != 0;
+}
+
+static void scratch_wipe_free(uint8_t *ptr, size_t len) {
+	if (ptr) {
+		crypto_zero(ptr, len);
+		wireguard_scratch_free(ptr);
+	}
+}
+
+void wireguard_kem_public_free(uint8_t *kem_public) {
+	scratch_wipe_free(kem_public, WG_KEM_PUBLIC_LEN);
+}
+
+// kem_out (hybrid only): receives the initiator's encapsulation key for the response, owned
+// by the caller from then on.
+static struct wireguard_peer *process_initiation(struct wireguard_device *device, const uint8_t *msg, bool hybrid, uint8_t **kem_out) {
 	struct wireguard_peer *ret_peer = NULL;
 	struct wireguard_peer *peer = NULL;
 	struct wireguard_handshake *handshake;
+	const uint8_t *msg_ephemeral = msg + OFF_INIT_EPHEMERAL;
+	const uint8_t *msg_static = msg + OFF_INIT_STATIC(hybrid);
+	const uint8_t *msg_timestamp = msg + OFF_INIT_TIMESTAMP(hybrid);
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
 	uint8_t hash[WIREGUARD_HASH_LEN];
@@ -587,29 +644,31 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 	uint8_t e[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t t[WIREGUARD_TAI64N_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
+	uint8_t *kem_public = NULL;
 	uint32_t now;
 	bool rate_limit;
 	bool replay;
+	bool kem_ok = true;
 
 	// We are the responder, other end is the initiator
 
 	// Ci := Hash(Construction) (precalculated hash)
-	memcpy(chaining_key, construction_hash, WIREGUARD_HASH_LEN);
+	memcpy(chaining_key, hybrid ? hybrid_construction_hash : construction_hash, WIREGUARD_HASH_LEN);
 
 	// Hi := Hash(Ci || Identifier
-	memcpy(hash, identifier_hash, WIREGUARD_HASH_LEN);
+	memcpy(hash, hybrid ? hybrid_identifier_hash : identifier_hash, WIREGUARD_HASH_LEN);
 
 	// Hi := Hash(Hi || Spubr)
 	wireguard_mix_hash(hash, device->public_key, WIREGUARD_PUBLIC_KEY_LEN);
 
 	 // Ci := Kdf1(Ci, Epubi)
-	wireguard_kdf1(chaining_key, chaining_key, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	wireguard_kdf1(chaining_key, chaining_key, msg_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// msg.ephemeral := Epubi
-	memcpy(e, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	memcpy(e, msg_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// Hi := Hash(Hi || msg.ephemeral)
-	wireguard_mix_hash(hash, msg->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+	wireguard_mix_hash(hash, msg_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// Calculate DH(Eprivi,Spubr)
 	wireguard_x25519(dh_calculation, device->private_key, e);
@@ -618,22 +677,37 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 		// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
 		wireguard_kdf2(chaining_key, key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
-		// msg.static := AEAD(k, 0, Spubi, Hi)
-		if (wireguard_aead_decrypt(s, msg->enc_static, sizeof(msg->enc_static), hash, WIREGUARD_HASH_LEN, 0, key)) {
+		if (hybrid) {
+			// msg.kem := AEAD(k, 0, KEMpubi, Hi); the static key below then takes nonce 1
+			// under the same k. A key that fails the FIPS 203 modulus check is dropped here.
+			kem_public = (uint8_t *)wireguard_scratch_alloc(WG_KEM_PUBLIC_LEN);
+			kem_ok = kem_public &&
+				wireguard_aead_decrypt(kem_public, msg + OFF_INIT_KEM, WIREGUARD_ENC_KEM_PUBLIC_LEN, hash, WIREGUARD_HASH_LEN, 0, key) &&
+				wg_kem_check_public(kem_public);
+			if (kem_ok) {
+				// Hi := Hash(Hi || msg.kem)
+				wireguard_mix_hash(hash, msg + OFF_INIT_KEM, WIREGUARD_ENC_KEM_PUBLIC_LEN);
+			}
+		}
+
+		// msg.static := AEAD(k, 0, Spubi, Hi)   (nonce 1 in the hybrid form)
+		if (kem_ok && wireguard_aead_decrypt(s, msg_static, ENC_STATIC_LEN, hash, WIREGUARD_HASH_LEN, hybrid ? 1 : 0, key)) {
 			// Hi := Hash(Hi || msg.static)
-			wireguard_mix_hash(hash, msg->enc_static, sizeof(msg->enc_static));
+			wireguard_mix_hash(hash, msg_static, ENC_STATIC_LEN);
 
 			peer = peer_lookup_by_pubkey(device, s);
-			if (peer) {
+			// The kind must be the one configured for this peer (wireguard-go:
+			// "verify that handshake type matches expectation"); there is no fallback.
+			if (peer && (peer->hybrid == hybrid)) {
 				handshake = &peer->handshake;
 
 				// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
 				wireguard_kdf2(chaining_key, key, chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
 
 				// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
-				if (wireguard_aead_decrypt(t, msg->enc_timestamp, sizeof(msg->enc_timestamp), hash, WIREGUARD_HASH_LEN, 0, key)) {
+				if (wireguard_aead_decrypt(t, msg_timestamp, ENC_TIMESTAMP_LEN, hash, WIREGUARD_HASH_LEN, 0, key)) {
 					// Hi := Hash(Hi || msg.timestamp)
-					wireguard_mix_hash(hash, msg->enc_timestamp, sizeof(msg->enc_timestamp));
+					wireguard_mix_hash(hash, msg_timestamp, ENC_TIMESTAMP_LEN);
 
 					now = wireguard_sys_now();
 
@@ -654,10 +728,17 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 						memcpy(handshake->remote_ephemeral, e, WIREGUARD_PUBLIC_KEY_LEN);
 						memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
 						memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
-						handshake->remote_index = msg->sender;
+						memcpy(&handshake->remote_index, msg + OFF_SENDER, sizeof(handshake->remote_index));
 						handshake->created_millis = now;
 						handshake->valid = true;
 						handshake->initiator = false;
+						handshake->hybrid = hybrid;
+						crypto_zero(handshake->kem_seed, sizeof(handshake->kem_seed));
+						if (hybrid) {
+							// The encapsulation key goes to the caller, for the response
+							*kem_out = kem_public;
+							kem_public = NULL;
+						}
 						ret_peer = peer;
 
 					} else {
@@ -667,7 +748,7 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 					// Failed to decrypt
 				}
 			} else {
-				// peer not found
+				// peer not found, or it speaks the other kind of handshake
 			}
 		} else {
 			// Failed to decrypt
@@ -676,6 +757,7 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 		// Bad X25519
 	}
 
+	scratch_wipe_free(kem_public, WG_KEM_PUBLIC_LEN);
 	crypto_zero(key, sizeof(key));
 	crypto_zero(hash, sizeof(hash));
 	crypto_zero(chaining_key, sizeof(chaining_key));
@@ -684,9 +766,22 @@ struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_dev
 	return ret_peer;
 }
 
-bool wireguard_process_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *src) {
+struct wireguard_peer *wireguard_process_initiation_message(struct wireguard_device *device, struct message_handshake_initiation *msg) {
+	return process_initiation(device, (const uint8_t *)msg, false, NULL);
+}
+
+struct wireguard_peer *wireguard_process_hybrid_initiation(struct wireguard_device *device, struct message_hybrid_initiation *msg, uint8_t **kem_public) {
+	if (!kem_public) {
+		return NULL;
+	}
+	*kem_public = NULL;
+	return process_initiation(device, (const uint8_t *)msg, true, kem_public);
+}
+
+static bool process_response(struct wireguard_device *device, struct wireguard_peer *peer, const uint8_t *src, bool hybrid) {
 	wireguard_expire_handshake(peer);
 	struct wireguard_handshake *handshake = &peer->handshake;
+	const uint8_t *src_ephemeral = src + OFF_RESP_EPHEMERAL;
 
 	bool result = false;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
@@ -694,40 +789,56 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 	uint8_t chaining_key[WIREGUARD_HASH_LEN];
 	uint8_t e[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t ephemeral_private[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t static_private[WIREGUARD_PUBLIC_KEY_LEN];
-	uint8_t preshared_key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t tau[WIREGUARD_PUBLIC_KEY_LEN];
+	uint8_t kem_shared[WG_KEM_SHARED_LEN];
+	uint8_t *kem_ciphertext = NULL;
+	bool kem_ok = true;
 
-	if (handshake->valid && handshake->initiator) {
+	// The response must be of the kind we sent, and the peer must still be configured
+	// for it (wireguard-go: msg.HasKEM != expectingKEM || msg.HasKEM != wantKEM).
+	if (handshake->valid && handshake->initiator && (handshake->hybrid == hybrid) && (peer->hybrid == hybrid)) {
 
 		memcpy(hash, handshake->hash, WIREGUARD_HASH_LEN);
 		memcpy(chaining_key, handshake->chaining_key, WIREGUARD_HASH_LEN);
 		memcpy(ephemeral_private, handshake->ephemeral_private, WIREGUARD_PUBLIC_KEY_LEN);
-		memcpy(preshared_key, peer->preshared_key, WIREGUARD_SESSION_KEY_LEN);
 
 		// (Eprivr, Epubr) := DH-Generate()
 		// Not required
 
 		// Cr := Kdf1(Cr,Epubr)
-		wireguard_kdf1(chaining_key, chaining_key, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		wireguard_kdf1(chaining_key, chaining_key, src_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 		// msg.ephemeral := Epubr
-		memcpy(e, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		memcpy(e, src_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 		// Hr := Hash(Hr || msg.ephemeral)
-		wireguard_mix_hash(hash, src->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		wireguard_mix_hash(hash, src_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 		// Cr := Kdf1(Cr, DH(Eprivr, Epubi))
 		// Calculate DH(Eprivr, Epubi)
 		wireguard_x25519(dh_calculation, ephemeral_private, e);
 		if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-			wireguard_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+			if (hybrid) {
+				// (Cr,k) := Kdf2(Cr, DH(Eprivr, Epubi)); msg.kem := AEAD(k, 0, KEMct, Hr);
+				// Hr := Hash(Hr || msg.kem); Cr := Kdf1(Cr, Decaps(KEMct))
+				wireguard_kdf2(chaining_key, key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+				kem_ciphertext = (uint8_t *)wireguard_scratch_alloc(WG_KEM_CIPHERTEXT_LEN);
+				kem_ok = kem_ciphertext &&
+					wireguard_aead_decrypt(kem_ciphertext, src + OFF_RESP_KEM, WIREGUARD_ENC_KEM_CIPHERTEXT_LEN, hash, WIREGUARD_HASH_LEN, 0, key) &&
+					wg_kem_decapsulate(kem_shared, kem_ciphertext, handshake->kem_seed);
+				if (kem_ok) {
+					wireguard_mix_hash(hash, src + OFF_RESP_KEM, WIREGUARD_ENC_KEM_CIPHERTEXT_LEN);
+					wireguard_kdf1(chaining_key, chaining_key, kem_shared, WG_KEM_SHARED_LEN);
+				}
+			} else {
+				wireguard_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+			}
 
 			// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
 			// CalculateDH(Eprivr, Spubi)
 			wireguard_x25519(dh_calculation, device->private_key, e);
-			if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
+			if (kem_ok && !crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
 				wireguard_kdf1(chaining_key, chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
 				// (Cr, t, k) := Kdf3(Cr, Q)
@@ -737,7 +848,7 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 				wireguard_mix_hash(hash, tau, WIREGUARD_HASH_LEN);
 
 				// msg.empty := AEAD(k, 0, E, Hr)
-				if (wireguard_aead_decrypt(NULL, src->enc_empty, sizeof(src->enc_empty), hash, WIREGUARD_HASH_LEN, 0, key)) {
+				if (wireguard_aead_decrypt(NULL, src + OFF_RESP_EMPTY(hybrid), WIREGUARD_AUTHTAG_LEN, hash, WIREGUARD_HASH_LEN, 0, key)) {
 					// Hr := Hash(Hr | msg.empty)
 					// Not required as discarded
 
@@ -745,7 +856,7 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 					memcpy(handshake->remote_ephemeral, e, WIREGUARD_HASH_LEN);
 					memcpy(handshake->hash, hash, WIREGUARD_HASH_LEN);
 					memcpy(handshake->chaining_key, chaining_key, WIREGUARD_HASH_LEN);
-					handshake->remote_index = src->sender;
+					memcpy(&handshake->remote_index, src + OFF_SENDER, sizeof(handshake->remote_index));
 
 					result = true;
 				} else {
@@ -753,7 +864,7 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 				}
 
 			} else {
-				// X25519 fail
+				// X25519 fail, or the ML-KEM step failed
 			}
 
 		} else {
@@ -761,15 +872,24 @@ bool wireguard_process_handshake_response(struct wireguard_device *device, struc
 		}
 
 	}
+	scratch_wipe_free(kem_ciphertext, WG_KEM_CIPHERTEXT_LEN);
 	crypto_zero(key, sizeof(key));
 	crypto_zero(hash, sizeof(hash));
 	crypto_zero(chaining_key, sizeof(chaining_key));
 	crypto_zero(ephemeral_private, sizeof(ephemeral_private));
-	crypto_zero(static_private, sizeof(static_private));
-	crypto_zero(preshared_key, sizeof(preshared_key));
+	crypto_zero(dh_calculation, sizeof(dh_calculation));
 	crypto_zero(tau, sizeof(tau));
+	crypto_zero(kem_shared, sizeof(kem_shared));
 
 	return result;
+}
+
+bool wireguard_process_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *src) {
+	return process_response(device, peer, (const uint8_t *)src, false);
+}
+
+bool wireguard_process_hybrid_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_response *src) {
+	return process_response(device, peer, (const uint8_t *)src, true);
 }
 
 bool wireguard_process_cookie_message(struct wireguard_device *device, struct wireguard_peer *peer, struct message_cookie_reply *src) {
@@ -793,37 +913,61 @@ bool wireguard_process_cookie_message(struct wireguard_device *device, struct wi
 	return result;
 }
 
-bool wireguard_create_handshake_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_initiation *dst) {
+// 5.4.4 Cookie MACs over a finished handshake message of `len` bytes
+static void add_macs(struct wireguard_peer *peer, uint8_t *msg, size_t len) {
+	uint8_t *mac1 = msg + len - (2 * WIREGUARD_COOKIE_LEN);
+	uint8_t *mac2 = msg + len - WIREGUARD_COOKIE_LEN;
+	// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
+	// The value Hash(Label-Mac1 || Spubm' ) above can be pre-computed
+	wireguard_mac(mac1, msg, len - (2 * WIREGUARD_COOKIE_LEN), peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
+
+	// if Lm = E or Lm ≥ 120:
+	if ((peer->cookie_millis == 0) || wireguard_expired(peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
+		// msg.mac2 := 0
+		crypto_zero(mac2, WIREGUARD_COOKIE_LEN);
+	} else {
+		// msg.mac2 := Mac(Lm, msgB)
+		wireguard_mac(mac2, msg, len - WIREGUARD_COOKIE_LEN, peer->cookie, WIREGUARD_COOKIE_LEN);
+	}
+}
+
+static bool create_initiation(struct wireguard_device *device, struct wireguard_peer *peer, uint8_t *dst, bool hybrid, bool retry) {
 	uint8_t timestamp[WIREGUARD_TAI64N_LEN];
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
+	uint8_t *dst_ephemeral = dst + OFF_INIT_EPHEMERAL;
+	uint8_t *dst_static = dst + OFF_INIT_STATIC(hybrid);
+	uint8_t *dst_timestamp = dst + OFF_INIT_TIMESTAMP(hybrid);
+	uint8_t *kem_public = NULL;
+	uint32_t sender;
+	bool kem_ok = true;
 	bool result = false;
 
 	struct wireguard_handshake *handshake = &peer->handshake;
 
-	memset(dst, 0, sizeof(struct message_handshake_initiation));
+	memset(dst, 0, INITIATION_LEN(hybrid));
 
 	// Ci := Hash(Construction) (precalculated hash)
-	memcpy(handshake->chaining_key, construction_hash, WIREGUARD_HASH_LEN);
+	memcpy(handshake->chaining_key, hybrid ? hybrid_construction_hash : construction_hash, WIREGUARD_HASH_LEN);
 
 	// Hi := Hash(Ci || Identifier)
-	memcpy(handshake->hash, identifier_hash, WIREGUARD_HASH_LEN);
+	memcpy(handshake->hash, hybrid ? hybrid_identifier_hash : identifier_hash, WIREGUARD_HASH_LEN);
 
 	// Hi := Hash(Hi || Spubr)
 	wireguard_mix_hash(handshake->hash, peer->public_key, WIREGUARD_PUBLIC_KEY_LEN);
 
 	// (Eprivi, Epubi) := DH-Generate()
 	wireguard_generate_private_key(handshake->ephemeral_private);
-	if (wireguard_generate_public_key(dst->ephemeral, handshake->ephemeral_private)) {
+	if (wireguard_generate_public_key(dst_ephemeral, handshake->ephemeral_private)) {
 
 		// Ci := Kdf1(Ci, Epubi)
-		wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dst_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 		// msg.ephemeral := Epubi
 		// Done above - public keys is calculated into dst->ephemeral
 
 		// Hi := Hash(Hi || msg.ephemeral)
-		wireguard_mix_hash(handshake->hash, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+		wireguard_mix_hash(handshake->hash, dst_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 		// Calculate DH(Eprivi,Spubr)
 		wireguard_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
@@ -832,50 +976,58 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 			// (Ci,k) := Kdf2(Ci,DH(Eprivi,Spubr))
 			wireguard_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
-			// msg.static := AEAD(k,0,Spubi, Hi)
-			wireguard_aead_encrypt(dst->enc_static, device->public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+			if (hybrid) {
+				// A fresh ML-KEM-768 key pair for every handshake; only its seed is kept.
+				// msg.kem := AEAD(k, 0, KEMpubi, Hi); Hi := Hash(Hi || msg.kem)
+				wireguard_random_bytes(handshake->kem_seed, WG_KEM_SEED_LEN);
+				kem_public = (uint8_t *)wireguard_scratch_alloc(WG_KEM_PUBLIC_LEN);
+				kem_ok = kem_public && wg_kem_public_from_seed(kem_public, handshake->kem_seed);
+				if (kem_ok) {
+					wireguard_aead_encrypt(dst + OFF_INIT_KEM, kem_public, WG_KEM_PUBLIC_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+					wireguard_mix_hash(handshake->hash, dst + OFF_INIT_KEM, WIREGUARD_ENC_KEM_PUBLIC_LEN);
+				}
+				scratch_wipe_free(kem_public, WG_KEM_PUBLIC_LEN);
+			}
 
-			// Hi := Hash(Hi || msg.static)
-			wireguard_mix_hash(handshake->hash, dst->enc_static, sizeof(dst->enc_static));
+			if (kem_ok) {
+				// msg.static := AEAD(k,0,Spubi, Hi)   (nonce 1 in the hybrid form: k has sealed msg.kem)
+				wireguard_aead_encrypt(dst_static, device->public_key, WIREGUARD_PUBLIC_KEY_LEN, handshake->hash, WIREGUARD_HASH_LEN, hybrid ? 1 : 0, key);
 
-			// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
-			// note DH(Sprivi,Spubr) is precomputed per peer
-			wireguard_kdf2(handshake->chaining_key, key, handshake->chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
+				// Hi := Hash(Hi || msg.static)
+				wireguard_mix_hash(handshake->hash, dst_static, ENC_STATIC_LEN);
 
-			// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
-			wireguard_tai64n_now(timestamp);
-			wireguard_aead_encrypt(dst->enc_timestamp, timestamp, WIREGUARD_TAI64N_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+				// (Ci,k) := Kdf2(Ci,DH(Sprivi,Spubr))
+				// note DH(Sprivi,Spubr) is precomputed per peer
+				wireguard_kdf2(handshake->chaining_key, key, handshake->chaining_key, peer->public_key_dh, WIREGUARD_PUBLIC_KEY_LEN);
 
-			// Hi := Hash(Hi || msg.timestamp)
-			wireguard_mix_hash(handshake->hash, dst->enc_timestamp, sizeof(dst->enc_timestamp));
+				// msg.timestamp := AEAD(k, 0, Timestamp(), Hi)
+				wireguard_tai64n_now(timestamp);
+				wireguard_aead_encrypt(dst_timestamp, timestamp, WIREGUARD_TAI64N_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
 
-			dst->type = MESSAGE_HANDSHAKE_INITIATION;
-			dst->sender = wireguard_generate_unique_index(device);
+				// Hi := Hash(Hi || msg.timestamp)
+				wireguard_mix_hash(handshake->hash, dst_timestamp, ENC_TIMESTAMP_LEN);
 
-			handshake->created_millis = wireguard_sys_now();
-			handshake->valid = true;
-			handshake->initiator = true;
-			handshake->local_index = dst->sender;
+				dst[0] = MESSAGE_HANDSHAKE_INITIATION;
+				dst[3] = (hybrid && retry) ? WIREGUARD_HANDSHAKE_RETRY_FLAG : 0;
+				sender = wireguard_generate_unique_index(device);
+				memcpy(dst + OFF_SENDER, &sender, sizeof(sender));
 
-			result = true;
+				handshake->created_millis = wireguard_sys_now();
+				handshake->valid = true;
+				handshake->initiator = true;
+				handshake->hybrid = hybrid;
+				handshake->local_index = sender;
+
+				result = true;
+			}
 		}
 	}
 
 	if (result) {
-		// 5.4.4 Cookie MACs
-		// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
-		// The value Hash(Label-Mac1 || Spubm' ) above can be pre-computed
-		wireguard_mac(dst->mac1, dst, (sizeof(struct message_handshake_initiation)-(2*WIREGUARD_COOKIE_LEN)), peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
-
-		// if Lm = E or Lm ≥ 120:
-		if ((peer->cookie_millis == 0) || wireguard_expired(peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
-			// msg.mac2 := 0
-			crypto_zero(dst->mac2, WIREGUARD_COOKIE_LEN);
-		} else {
-			// msg.mac2 := Mac(Lm, msgB)
-			wireguard_mac(dst->mac2, dst, (sizeof(struct message_handshake_initiation)-(WIREGUARD_COOKIE_LEN)), peer->cookie, WIREGUARD_COOKIE_LEN);
-
-		}
+		add_macs(peer, dst, INITIATION_LEN(hybrid));
+	} else {
+		// The state above is half written: whatever handshake was pending is gone
+		wireguard_destroy_handshake(peer);
 	}
 
 	crypto_zero(key, sizeof(key));
@@ -883,41 +1035,74 @@ bool wireguard_create_handshake_initiation(struct wireguard_device *device, stru
 	return result;
 }
 
-bool wireguard_create_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *dst) {
+bool wireguard_create_handshake_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_initiation *dst) {
+	return !peer->hybrid && create_initiation(device, peer, (uint8_t *)dst, false, false);
+}
+
+bool wireguard_create_hybrid_initiation(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_initiation *dst, bool retry) {
+	return peer->hybrid && create_initiation(device, peer, (uint8_t *)dst, true, retry);
+}
+
+static bool create_response(struct wireguard_device *device, struct wireguard_peer *peer, uint8_t *dst, bool hybrid, bool retry, const uint8_t *kem_public) {
 	wireguard_expire_handshake(peer);
 	struct wireguard_handshake *handshake = &peer->handshake;
 	uint8_t key[WIREGUARD_SESSION_KEY_LEN];
 	uint8_t dh_calculation[WIREGUARD_PUBLIC_KEY_LEN];
 	uint8_t tau[WIREGUARD_HASH_LEN];
+	uint8_t kem_coins[WG_KEM_COINS_LEN];
+	uint8_t kem_shared[WG_KEM_SHARED_LEN];
+	uint8_t *dst_ephemeral = dst + OFF_RESP_EPHEMERAL;
+	uint8_t *dst_empty = dst + OFF_RESP_EMPTY(hybrid);
+	uint8_t *kem_ciphertext = NULL;
+	uint32_t sender;
+	bool started = false;
+	bool kem_ok = true;
 	bool result = false;
 
-	memset(dst, 0, sizeof(struct message_handshake_response));
+	memset(dst, 0, RESPONSE_LEN(hybrid));
 
-	if (handshake->valid && !handshake->initiator) {
+	if (handshake->valid && !handshake->initiator && (handshake->hybrid == hybrid) &&
+		(!hybrid || kem_public)) {
+		started = true;
 
 		// (Eprivr, Epubr) := DH-Generate()
 		wireguard_generate_private_key(handshake->ephemeral_private);
-		if (wireguard_generate_public_key(dst->ephemeral, handshake->ephemeral_private)) {
+		if (wireguard_generate_public_key(dst_ephemeral, handshake->ephemeral_private)) {
 
 			// Cr := Kdf1(Cr,Epubr)
-			wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+			wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dst_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 			// msg.ephemeral := Epubr
 			// Copied above when generated
 
 			// Hr := Hash(Hr || msg.ephemeral)
-			wireguard_mix_hash(handshake->hash, dst->ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
+			wireguard_mix_hash(handshake->hash, dst_ephemeral, WIREGUARD_PUBLIC_KEY_LEN);
 
 			// Cr := Kdf1(Cr, DH(Eprivr, Epubi))
 			// Calculate DH(Eprivi,Spubr)
 			wireguard_x25519(dh_calculation, handshake->ephemeral_private, handshake->remote_ephemeral);
 			if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
-				wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+				if (hybrid) {
+					// (Cr,k) := Kdf2(Cr, DH(Eprivr, Epubi)); (ss, ct) := Encaps(KEMpubi);
+					// msg.kem := AEAD(k, 0, ct, Hr); Hr := Hash(Hr || msg.kem); Cr := Kdf1(Cr, ss)
+					wireguard_kdf2(handshake->chaining_key, key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+					wireguard_random_bytes(kem_coins, sizeof(kem_coins));
+					kem_ciphertext = (uint8_t *)wireguard_scratch_alloc(WG_KEM_CIPHERTEXT_LEN);
+					kem_ok = kem_ciphertext && wg_kem_encapsulate(kem_ciphertext, kem_shared, kem_public, kem_coins);
+					if (kem_ok) {
+						wireguard_aead_encrypt(dst + OFF_RESP_KEM, kem_ciphertext, WG_KEM_CIPHERTEXT_LEN, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+						wireguard_mix_hash(handshake->hash, dst + OFF_RESP_KEM, WIREGUARD_ENC_KEM_CIPHERTEXT_LEN);
+						wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, kem_shared, WG_KEM_SHARED_LEN);
+					}
+					scratch_wipe_free(kem_ciphertext, WG_KEM_CIPHERTEXT_LEN);
+				} else {
+					wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
+				}
 
 				// Cr := Kdf1(Cr, DH(Eprivr, Spubi))
 				// Calculate DH(Eprivi,Spubr)
 				wireguard_x25519(dh_calculation, handshake->ephemeral_private, peer->public_key);
-				if (!crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
+				if (kem_ok && !crypto_equal(dh_calculation, zero_key, WIREGUARD_PUBLIC_KEY_LEN)) {
 					wireguard_kdf1(handshake->chaining_key, handshake->chaining_key, dh_calculation, WIREGUARD_PUBLIC_KEY_LEN);
 
 					// (Cr, t, k) := Kdf3(Cr, Q)
@@ -927,20 +1112,22 @@ bool wireguard_create_handshake_response(struct wireguard_device *device, struct
 					wireguard_mix_hash(handshake->hash, tau, WIREGUARD_HASH_LEN);
 
 					// msg.empty := AEAD(k, 0, E, Hr)
-					wireguard_aead_encrypt(dst->enc_empty, NULL, 0, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
+					wireguard_aead_encrypt(dst_empty, NULL, 0, handshake->hash, WIREGUARD_HASH_LEN, 0, key);
 
 					// Hr := Hash(Hr | msg.empty)
-					wireguard_mix_hash(handshake->hash, dst->enc_empty, sizeof(dst->enc_empty));
+					wireguard_mix_hash(handshake->hash, dst_empty, WIREGUARD_AUTHTAG_LEN);
 
-					dst->type = MESSAGE_HANDSHAKE_RESPONSE;
-					dst->receiver = handshake->remote_index;
-					dst->sender = wireguard_generate_unique_index(device);
+					dst[0] = MESSAGE_HANDSHAKE_RESPONSE;
+					dst[3] = (hybrid && retry) ? WIREGUARD_HANDSHAKE_RETRY_FLAG : 0;
+					memcpy(dst + OFF_RESP_RECEIVER, &handshake->remote_index, sizeof(handshake->remote_index));
+					sender = wireguard_generate_unique_index(device);
+					memcpy(dst + OFF_SENDER, &sender, sizeof(sender));
 					// Update handshake object too
-					handshake->local_index = dst->sender;
+					handshake->local_index = sender;
 
 					result = true;
 				} else {
-					// Bad x25519
+					// Bad x25519, or the ML-KEM step failed
 				}
 			} else {
 				// Bad x25519
@@ -952,25 +1139,26 @@ bool wireguard_create_handshake_response(struct wireguard_device *device, struct
 	}
 
 	if (result) {
-		// 5.4.4 Cookie MACs
-		// msg.mac1 := Mac(Hash(Label-Mac1 || Spubm' ), msgA)
-		// The value Hash(Label-Mac1 || Spubm' ) above can be pre-computed
-		wireguard_mac(dst->mac1, dst, (sizeof(struct message_handshake_response)-(2*WIREGUARD_COOKIE_LEN)), peer->label_mac1_key, WIREGUARD_SESSION_KEY_LEN);
-
-		// if Lm = E or Lm ≥ 120:
-		if ((peer->cookie_millis == 0) || wireguard_expired(peer->cookie_millis, COOKIE_SECRET_MAX_AGE)) {
-			// msg.mac2 := 0
-			crypto_zero(dst->mac2, WIREGUARD_COOKIE_LEN);
-		} else {
-			// msg.mac2 := Mac(Lm, msgB)
-			wireguard_mac(dst->mac2, dst, (sizeof(struct message_handshake_response)-(WIREGUARD_COOKIE_LEN)), peer->cookie, WIREGUARD_COOKIE_LEN);
-		}
+		add_macs(peer, dst, RESPONSE_LEN(hybrid));
+	} else if (started) {
+		// The chaining key and hash are half advanced: the initiation cannot be answered any more
+		wireguard_destroy_handshake(peer);
 	}
 
 	crypto_zero(key, sizeof(key));
 	crypto_zero(dh_calculation, sizeof(dh_calculation));
 	crypto_zero(tau, sizeof(tau));
+	crypto_zero(kem_coins, sizeof(kem_coins));
+	crypto_zero(kem_shared, sizeof(kem_shared));
 	return result;
+}
+
+bool wireguard_create_handshake_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_handshake_response *dst) {
+	return create_response(device, peer, (uint8_t *)dst, false, false, NULL);
+}
+
+bool wireguard_create_hybrid_response(struct wireguard_device *device, struct wireguard_peer *peer, struct message_hybrid_response *dst, bool retry, const uint8_t *kem_public) {
+	return create_response(device, peer, (uint8_t *)dst, true, retry, kem_public);
 }
 
 void wireguard_create_cookie_reply(struct wireguard_device *device, struct message_cookie_reply *dst, const uint8_t *mac1, uint32_t index, uint8_t *source_addr_port, size_t source_length) {

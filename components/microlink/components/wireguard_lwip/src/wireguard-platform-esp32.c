@@ -6,6 +6,7 @@
 #include "wireguard-platform.h"
 #include "esp_random.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "lwip/sys.h"
 #include <string.h>
 #include <sys/time.h>
@@ -90,6 +91,25 @@ void wireguard_tai64n_now(uint8_t *output) {
 void wireguard_random_bytes(void *bytes, size_t size) {
     // Use ESP32 hardware RNG
     esp_fill_random(bytes, size);
+}
+
+/* ============================================================================
+ * Scratch memory (ML-KEM working buffers)
+ * ========================================================================== */
+
+void *wireguard_scratch_alloc(size_t size) {
+    void *p = NULL;
+#if CONFIG_SPIRAM
+    p = heap_caps_aligned_alloc(32, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#endif
+    if (!p) {
+        p = heap_caps_aligned_alloc(32, size, MALLOC_CAP_8BIT);
+    }
+    return p;
+}
+
+void wireguard_scratch_free(void *ptr) {
+    heap_caps_free(ptr);
 }
 
 /* ============================================================================

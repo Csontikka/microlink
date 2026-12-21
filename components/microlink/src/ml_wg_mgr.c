@@ -70,6 +70,32 @@ static void wg_tcpip_sync(void (*fn)(void *), void *arg)
     if (e != ESP_OK) ESP_LOGE(TAG, "esp_netif_tcpip_exec failed: %s", esp_err_to_name(e));
 }
 
+/* The handshake kind for a peer, from what the netmap says about it and from the
+ * switch (tailscale: peer.Cap() >= 152 && !peer.HasCap(DisableHybridHandshakes)). */
+static bool ml_peer_wants_hybrid(const microlink_t *ml, const ml_peer_t *p)
+{
+    return ml->config.pq_hybrid_enabled && (p->cap >= ML_CAP_HYBRID_HANDSHAKE) && !p->no_hybrid;
+}
+
+struct wg_set_hybrid_call { struct netif *netif; u8_t index; bool hybrid; };
+static void wg_set_hybrid_cb(void *arg)
+{
+    struct wg_set_hybrid_call *c = (struct wg_set_hybrid_call *)arg;
+    wireguardif_set_peer_hybrid(c->netif, c->index, c->hybrid);
+}
+
+/* Give the peer's handshake kind to the WireGuard layer, when it differs from what that
+ * layer has. Serialised through the TCPIP task like the other peer changes. */
+static void ml_peer_push_hybrid(microlink_t *ml, ml_peer_t *p)
+{
+    if (!ml->wg_netif || p->wg_peer_index < 0) return;
+    struct wireguard_device *dev = wireguardif_device((struct netif *)ml->wg_netif);
+    if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS && dev->peers[p->wg_peer_index].valid &&
+        dev->peers[p->wg_peer_index].hybrid == p->hybrid) return;
+    struct wg_set_hybrid_call c = { (struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, p->hybrid };
+    wg_tcpip_sync(wg_set_hybrid_cb, &c);
+}
+
 /* udp_sendto on the raw WG output PCB from any task.
  *
  * Without lwIP core locking a raw-API call is only safe on the TCPIP thread.
@@ -1243,6 +1269,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     bool was_online = !new_slot && p->online;
     p->online = update->has_online ? update->online : true;
     if (was_online && !p->online) s_peer_went_offline = true;
+    /* Capability version: a full node always carries the current value. */
+    p->cap = update->has_cap ? update->cap : 0;
+    p->no_hybrid = update->has_capmap ? update->no_hybrid : false;
+    p->hybrid = ml_peer_wants_hybrid(ml, p);
     if (update->has_node_id) {
         p->node_id = update->node_id;
     }
@@ -1267,6 +1297,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         wg_peer.public_key = peer_b64;
         wg_peer.preshared_key = NULL;
+        wg_peer.hybrid = p->hybrid;
 
         /* Allowed IP: PEER's VPN IP
          * wireguard-lwip uses allowed_ip for TWO purposes:
@@ -1303,6 +1334,12 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
         if (wg_err == ERR_OK && wg_peer_idx != WIREGUARDIF_INVALID_INDEX) {
             p->wg_peer_index = wg_peer_idx;
+            /* A peer the WireGuard layer already had keeps its settings in
+             * wireguardif_add_peer(); its handshake kind may have changed. */
+            ml_peer_push_hybrid(ml, p);
+            if (p->hybrid) {
+                ESP_LOGI(TAG, "Peer %s: hybrid (ML-KEM-768) handshake, cap=%u", p->hostname, (unsigned)p->cap);
+            }
 
             /* Verify the WG internal peer key matches what we passed */
             struct wireguard_device *dev = wireguardif_device(netif);
@@ -1733,6 +1770,14 @@ static void process_peer_updates(microlink_t *ml) {
                     }
                     if (update->has_online) {
                         p->online = update->online;
+                    }
+                    if (update->has_cap) p->cap = update->cap;
+                    if (update->has_capmap) p->no_hybrid = update->no_hybrid;
+                    if (ml_peer_wants_hybrid(ml, p) != p->hybrid) {
+                        p->hybrid = !p->hybrid;
+                        ESP_LOGI(TAG, "Peer %s: handshake kind -> %s (cap=%u)", p->hostname,
+                                 p->hybrid ? "hybrid" : "classical", (unsigned)p->cap);
+                        ml_peer_push_hybrid(ml, p);
                     }
                     ESP_LOGI(TAG, "Peer patched: %s (NodeID=%llu eps=%d derp=%d online=%d)",
                              p->hostname, (unsigned long long)p->node_id,

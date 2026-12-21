@@ -37,6 +37,7 @@ static const char *TAG = "microlink";
 #define NVS_KEY_WG_PUB      "wg_public"
 #define NVS_KEY_DISCO_PRI   "disco_pri"
 #define NVS_KEY_DISCO_PUB   "disco_pub"
+#define NVS_KEY_CAP_VER     "cap_ver"
 
 /* X25519 from ml_x25519.h */
 #include "ml_x25519.h"
@@ -91,10 +92,33 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
 
     /* DISCO key */
     key_len = 32;
+    /* The capability version this start announces, against the one the last start
+     * announced. The control plane hands a node's changed capability version to its
+     * peers only together with a change the peers use (measured: home relay region,
+     * routes; never the version or the Hostinfo alone), and a peer that keeps the old
+     * version picks the wrong handshake kind for us, with no fallback. tailscaled never
+     * meets this because it takes a new disco key at every start; here the disco key is
+     * persistent, so a changed version gets a new one. */
+    uint16_t cap_ver = ml->config.pq_hybrid_enabled ? ML_CAP_HYBRID_HANDSHAKE : ML_CTRL_PROTOCOL_VER;
+    uint16_t cap_ver_last = 0;
+    /* No stored value: firmware before this one, which always announced ML_CTRL_PROTOCOL_VER. */
+    if (nvs_get_u16(nvs, NVS_KEY_CAP_VER, &cap_ver_last) != ESP_OK) cap_ver_last = 0;
+    bool cap_ver_stored = (cap_ver_last != 0);
+    if (!cap_ver_stored) cap_ver_last = ML_CTRL_PROTOCOL_VER;
+    bool cap_ver_changed = (cap_ver_last != cap_ver);
+    bool disco_renewed = false;
+    if (cap_ver_changed || !cap_ver_stored) {
+        nvs_set_u16(nvs, NVS_KEY_CAP_VER, cap_ver);
+    }
     if (nvs_get_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, &key_len) != ESP_OK) {
         generate_keypair(ml->disco_private_key, ml->disco_public_key);
         need_save = true;
         ESP_LOGI(TAG, "Generated new DISCO key");
+    } else if (cap_ver_changed) {
+        /* Not need_save: the identity (machine and node key) is the stored one. */
+        generate_keypair(ml->disco_private_key, ml->disco_public_key);
+        disco_renewed = true;
+        ESP_LOGI(TAG, "Generated new DISCO key (capability version %u -> %u)", (unsigned)cap_ver_last, (unsigned)cap_ver);
     } else {
         key_len = 32;
         nvs_get_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, &key_len);
@@ -110,6 +134,11 @@ static esp_err_t load_or_generate_keys(microlink_t *ml) {
         nvs_commit(nvs);
         ESP_LOGI(TAG, "Keys saved to NVS");
     } else {
+        if (disco_renewed) {
+            nvs_set_blob(nvs, NVS_KEY_DISCO_PRI, ml->disco_private_key, 32);
+            nvs_set_blob(nvs, NVS_KEY_DISCO_PUB, ml->disco_public_key, 32);
+        }
+        if (disco_renewed || cap_ver_changed || !cap_ver_stored) nvs_commit(nvs);
         ESP_LOGI(TAG, "Keys loaded from NVS");
     }
     /* All three keypairs survived = persistent identity. Surfaced to
@@ -511,7 +540,8 @@ skip_bsd_socket:
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr", ML_TASK_WG_MGR_STACK,
+    ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr",
+                                   ml->config.pq_hybrid_enabled ? ML_TASK_WG_MGR_STACK_PQ : ML_TASK_WG_MGR_STACK,
                                    ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create wg_mgr task");
