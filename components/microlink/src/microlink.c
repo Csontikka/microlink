@@ -758,6 +758,9 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
         return ESP_ERR_INVALID_ARG;
     }
     const ml_peer_t *p = &ml->peers[index];
+    /* remove_peer() and the evictions only clear the flag of a slot below
+     * peer_count: its address and routes are no longer the peer's. */
+    if (!p->active) return ESP_ERR_NOT_FOUND;
     info->vpn_ip = p->vpn_ip;
     strncpy(info->hostname, p->hostname, sizeof(info->hostname) - 1);
     memcpy(info->public_key, p->public_key, 32);

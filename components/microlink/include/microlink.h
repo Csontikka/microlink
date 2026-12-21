@@ -266,7 +266,8 @@ uint32_t microlink_netmaps_applied(const microlink_t *ml);
  * @param ml Handle
  * @param index Peer index (0 to peer_count-1)
  * @param info Output peer info (copied)
- * @return ESP_OK if valid index
+ * @return ESP_OK if valid index, ESP_ERR_NOT_FOUND for a slot whose peer
+ *         was removed or evicted (callers skip it)
  */
 esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_peer_info_t *info);
 
