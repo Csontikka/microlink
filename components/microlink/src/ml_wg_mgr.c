@@ -1005,6 +1005,7 @@ static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
  * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
  * parked online peer. */
 static bool s_peer_went_offline;
+static bool s_list_open;        /* defined with the held-back adds below */
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
@@ -1030,8 +1031,15 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         }
         idx = (active_n < ml->config.max_peers) ? free_idx : -1;
 
+        /* No eviction while a peer list is open: a peer that looks
+         * evictable now (offline in the last list, or cached and not yet
+         * confirmed) may be listed online further down the same list.
+         * The peer is parked instead, and ML_PEER_LIST_END decides, with
+         * the whole list known. */
+        bool may_evict = !s_list_open;
+
         /* Peer table full — evict LRU non-priority peer if incoming peer is priority */
-        if (idx < 0 && ml->config.priority_peer_ip != 0 &&
+        if (idx < 0 && may_evict && ml->config.priority_peer_ip != 0 &&
             update->vpn_ip == ml->config.priority_peer_ip) {
             uint64_t oldest_ms = UINT64_MAX;
             int evict_idx = -1;
@@ -1064,7 +1072,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         /* Peer table full — an online peer takes the slot of an offline one */
         if (idx < 0) {
             bool incoming_online = update->has_online ? update->online : true;
-            if (incoming_online) idx = evict_offline_peer(ml, update);
+            if (incoming_online && may_evict) idx = evict_offline_peer(ml, update);
         }
 
         if (idx < 0) {
@@ -1382,6 +1390,11 @@ static void flush_deferred_adds(microlink_t *ml) {
 /* true: the update is kept in s_deferred and freed by flush_deferred_adds(). */
 static bool defer_peer_add(microlink_t *ml, ml_peer_update_t *update) {
     if (!s_list_open || s_deferred_count >= ML_DEFERRED_ADD_MAX) return false;
+    /* An offline peer would not get a slot at the end either: it is parked
+     * right away (add_peer() refuses it, no eviction while the list is
+     * open). So is an online one when the held-back list is full; the
+     * admission at ML_PEER_LIST_END takes it from the parked list. */
+    if (update->has_online && !update->online) return false;
     if (find_peer_by_key(ml, update->public_key) >= 0) return false;
     if (!peer_table_full(ml)) return false;
     s_deferred[s_deferred_count++] = update;
@@ -1488,6 +1501,9 @@ static void process_peer_updates(microlink_t *ml) {
     ml_peer_update_t *update;
     while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) {
         if (!update) continue;
+        /* The end-of-list timeout counts from the last element received,
+         * not from BEGIN: a long list arriving slowly is not cut short. */
+        if (s_list_open) s_list_open_ms = ml_get_time_ms();
         switch (update->action) {
         case ML_PEER_ADD:
             if (defer_peer_add(ml, update)) continue;   /* not freed here */
@@ -1497,7 +1513,8 @@ static void process_peer_updates(microlink_t *ml) {
             remove_peer(ml, update);
             break;
         case ML_PEER_LIST_BEGIN:
-            flush_deferred_adds(ml);    /* the previous list's END was lost */
+            s_list_open = false;        /* the previous list's END was lost */
+            flush_deferred_adds(ml);
             s_list_open = true;
             s_list_open_ms = ml_get_time_ms();
             s_list_authoritative = update->authoritative;
@@ -1507,8 +1524,8 @@ static void process_peer_updates(microlink_t *ml) {
             break;
         case ML_PEER_LIST_END: {
             bool was_open = s_list_open;    /* not closed by the timeout */
+            s_list_open = false;            /* evictions are allowed again */
             flush_deferred_adds(ml);
-            s_list_open = false;
             /* A full list that no longer names a parked peer: it has left.
              * Only when coord says every listed peer arrived: a lost ADD
              * would otherwise drop a live member. The NVS entry is kept;
@@ -1524,9 +1541,10 @@ static void process_peer_updates(microlink_t *ml) {
             }
             s_list_authoritative = false;
             /* Parked online peers take the slots the list freed, and those
-             * of table peers it showed offline (through the eviction rule).
-             * Stops at the first one that finds no slot; an evicted peer is
-             * parked offline, so it is not picked again. */
+             * of table peers it showed offline (through the eviction rule):
+             * every parked online peer is considered, newest first, the ones
+             * the list parked included. Stops when no slot can be had; an
+             * evicted peer is parked offline, so it is not picked again. */
             for (int n = 0; n < ML_PARKED_MAX; n++) {
                 if (!admit_parked_online(ml)) break;
             }
@@ -1545,8 +1563,8 @@ static void process_peer_updates(microlink_t *ml) {
              * its peers are all queued ahead of it, so close it first. It
              * does not count as authoritative for the parked list. */
             if (s_list_open) {
-                flush_deferred_adds(ml);
                 s_list_open = false;
+                flush_deferred_adds(ml);
                 s_list_authoritative = false;
             }
             __sync_synchronize();
@@ -1629,8 +1647,8 @@ static void process_peer_updates(microlink_t *ml) {
     if (s_list_open && ml_get_time_ms() - s_list_open_ms > ML_LIST_END_TIMEOUT_MS) {
         ESP_LOGW(TAG, "Peer list end not received in %d ms — closing the list",
                  ML_LIST_END_TIMEOUT_MS);
-        flush_deferred_adds(ml);
         s_list_open = false;
+        flush_deferred_adds(ml);
         s_list_authoritative = false;
     }
 }
