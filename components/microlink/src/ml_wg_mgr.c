@@ -1458,6 +1458,17 @@ static bool admit_parked_online(microlink_t *ml) {
     return added;
 }
 
+/* After a list closes (END, timeout, or a lost END): parked online peers
+ * take the slots the list freed, and those of table peers it showed offline
+ * (through the eviction rule) -- every parked online peer is considered,
+ * newest first, the ones the list parked included. Stops when no slot can
+ * be had; an evicted peer is parked offline, so it is not picked again. */
+static void admit_all_parked(microlink_t *ml) {
+    for (int n = 0; n < ML_PARKED_MAX; n++) {
+        if (!admit_parked_online(ml)) break;
+    }
+}
+
 static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* PeersRemoved identifies the peer by NodeID (#42); the authoritative
      * sweep and the legacy nodekey form identify it by public key. */
@@ -1524,8 +1535,11 @@ static void process_peer_updates(microlink_t *ml) {
             remove_peer(ml, update);
             break;
         case ML_PEER_LIST_BEGIN:
-            s_list_open = false;        /* the previous list's END was lost */
-            flush_deferred_adds(ml);
+            if (s_list_open) {          /* the previous list's END was lost */
+                s_list_open = false;
+                flush_deferred_adds(ml);
+                admit_all_parked(ml);
+            }
             s_list_open = true;
             s_list_open_ms = ml_get_time_ms();
             s_list_authoritative = update->authoritative;
@@ -1555,14 +1569,7 @@ static void process_peer_updates(microlink_t *ml) {
             }
             s_list_authoritative = false;
             flush_deferred_adds(ml);
-            /* Parked online peers take the slots the list freed, and those
-             * of table peers it showed offline (through the eviction rule):
-             * every parked online peer is considered, newest first, the ones
-             * the list parked included. Stops when no slot can be had; an
-             * evicted peer is parked offline, so it is not picked again. */
-            for (int n = 0; n < ML_PARKED_MAX; n++) {
-                if (!admit_parked_online(ml)) break;
-            }
+            admit_all_parked(ml);
             /* A full netmap, every entry of it delivered: the table now holds
              * this session's peers and routes. Counted after the table is
              * ordered (microlink_netmaps_applied() is read by other tasks). */
@@ -1581,6 +1588,7 @@ static void process_peer_updates(microlink_t *ml) {
                 s_list_open = false;
                 flush_deferred_adds(ml);
                 s_list_authoritative = false;
+                admit_all_parked(ml);
             }
             __sync_synchronize();
             ml->netmaps_applied++;
@@ -1665,6 +1673,7 @@ static void process_peer_updates(microlink_t *ml) {
         s_list_open = false;
         flush_deferred_adds(ml);
         s_list_authoritative = false;
+        admit_all_parked(ml);
     }
 }
 
