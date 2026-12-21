@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include <stdlib.h>
 #include <string.h>
 
 static const char *TAG = "ml_peer_nvs";
@@ -245,10 +246,22 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
     if (!s_initialized || !peers || !s_table) return 0;
     if (s_table->count == 0) return 0;
 
+    /* The most recently used entries first (highest lru_counter). The cache
+     * holds more peers than the table; taking them in table order loaded
+     * whichever came first, often peers not seen for a long time. */
+    bool *taken = calloc(s_table->count, sizeof(bool));
+    if (!taken) return 0;
+
     int loaded = 0;
-    for (int i = 0; i < s_table->count && loaded < max_peers; i++) {
+    while (loaded < max_peers) {
+        int i = -1;
+        for (int j = 0; j < s_table->count; j++) {
+            if (taken[j] || s_table->entries[j].vpn_ip == 0) continue;
+            if (i < 0 || s_table->entries[j].lru_counter > s_table->entries[i].lru_counter) i = j;
+        }
+        if (i < 0) break;
+        taken[i] = true;
         peer_nvs_entry_t *entry = &s_table->entries[i];
-        if (entry->vpn_ip == 0) continue;
 
         ml_peer_t *p = &peers[loaded];
         memset(p, 0, sizeof(ml_peer_t));
@@ -282,6 +295,7 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
         ESP_LOGI(TAG, "Loaded cached peer: %s (%s)", p->hostname, ip_str);
     }
 
+    free(taken);
     ESP_LOGI(TAG, "Loaded %d cached peers from NVS", loaded);
     return loaded;
 }
