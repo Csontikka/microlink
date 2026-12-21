@@ -1690,9 +1690,14 @@ static void process_peer_updates(microlink_t *ml) {
                         ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
                         if (u) {
                             parked_to_update(r, u);
-                            ESP_LOGI(TAG, "Parked peer %s is online again — adding",
-                                     u->hostname);
-                            process_peer_add(ml, u, false);
+                            int res = process_peer_add(ml, u, false);
+                            if (res >= 0) {
+                                ESP_LOGI(TAG, "Parked peer %s is online again — added",
+                                         u->hostname);
+                            } else {
+                                ESP_LOGD(TAG, "Parked peer %s is online again — %s, stays parked",
+                                         u->hostname, res == -1 ? "refused" : "no slot");
+                            }
                             free(u);
                         }
                     }
