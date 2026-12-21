@@ -88,7 +88,28 @@ static void load_table(void) {
         memset(s_table, 0, sizeof(peer_nvs_table_t));
         s_table->magic = PEER_NVS_MAGIC;
         s_table->version = PEER_NVS_VERSION;
+        return;
     }
+
+    /* Renumber the entries by recency, counted back from the clock modulo
+     * 2^16: a counter above the clock was written before the clock wrapped
+     * (older builds let it wrap), so it is the oldest, not the newest. After
+     * this the counters are 1..count in order and the clock is count; the
+     * preload and the LRU eviction compare plain values. The blob format is
+     * unchanged; the next write stores the renumbered table. */
+    if (s_table->count > ML_NVS_MAX_PEERS) s_table->count = ML_NVS_MAX_PEERS;
+    uint16_t rank[ML_NVS_MAX_PEERS];
+    for (int i = 0; i < s_table->count; i++) {
+        uint16_t age_i = (uint16_t)(s_table->lru_clock - s_table->entries[i].lru_counter);
+        uint16_t r = 1;
+        for (int j = 0; j < s_table->count; j++) {
+            uint16_t age_j = (uint16_t)(s_table->lru_clock - s_table->entries[j].lru_counter);
+            if (age_j > age_i || (age_j == age_i && j < i)) r++;
+        }
+        rank[i] = r;
+    }
+    for (int i = 0; i < s_table->count; i++) s_table->entries[i].lru_counter = rank[i];
+    s_table->lru_clock = s_table->count;
 }
 
 static esp_err_t flush_table(void) {
