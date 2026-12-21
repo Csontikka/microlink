@@ -1411,6 +1411,8 @@ static bool s_list_open;
 static uint64_t s_list_open_ms;     /* last own entry of the open list */
 static uint64_t s_list_begin_ms;    /* its BEGIN */
 static uint32_t s_list_seq;         /* its sequence number */
+static uint32_t s_closed_list_seq;  /* list closed by the timeout, END not seen */
+static bool     s_closed_list_auth; /* ... and its BEGIN was authoritative */
 #define ML_LIST_END_TIMEOUT_MS 5000
 #define ML_LIST_MAX_OPEN_MS    30000
 
@@ -1601,6 +1603,7 @@ static void process_peer_updates(microlink_t *ml) {
                 admit_all_parked(ml);
             }
             s_list_open = true;
+            s_closed_list_seq = 0;
             s_list_open_ms = s_list_begin_ms = ml_get_time_ms();
             s_list_seq = update->list_seq;
             s_list_authoritative = update->authoritative;
@@ -1644,7 +1647,14 @@ static void process_peer_updates(microlink_t *ml) {
             /* A full netmap, every entry of it delivered: the table now holds
              * this session's peers and routes. Counted after the table is
              * ordered (microlink_netmaps_applied() is read by other tasks). */
-            if (applied) {
+            /* The END of a list the timeout closed: by now every entry of
+             * that list is applied (the queue is in order), so an applied
+             * END still counts. The parked drop is skipped: the timeout
+             * already admitted peers on the list's state. */
+            bool late = !was_open && update->authoritative && update->list_seq != 0 &&
+                        update->list_seq == s_closed_list_seq && s_closed_list_auth;
+            s_closed_list_seq = 0;
+            if (applied || late) {
                 __sync_synchronize();
                 ml->netmaps_applied++;
             }
@@ -1750,6 +1760,8 @@ static void process_peer_updates(microlink_t *ml) {
                         now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS)) {
         ESP_LOGW(TAG, "Peer list end not received (%d ms quiet / %d ms open) — closing the list",
                  ML_LIST_END_TIMEOUT_MS, ML_LIST_MAX_OPEN_MS);
+        s_closed_list_seq = s_list_seq;
+        s_closed_list_auth = s_list_authoritative;
         s_list_open = false;
         flush_deferred_adds(ml);
         s_list_authoritative = false;
