@@ -847,6 +847,10 @@ esp_err_t ml_peer_nvs_init(void);
 void ml_peer_nvs_deinit(void);
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer);
 int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers);
+
+/* Parked peer list (ml_wg_mgr.c), for microlink_get_parked_peer_*(). */
+int  ml_wg_mgr_parked_slots(void);
+bool ml_wg_mgr_parked_get(int index, microlink_parked_peer_info_t *out);
 esp_err_t ml_peer_nvs_remove(const uint8_t public_key[32]);
 esp_err_t ml_peer_nvs_clear(void);
 

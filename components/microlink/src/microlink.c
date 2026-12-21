@@ -781,6 +781,18 @@ esp_err_t microlink_get_peer_info(const microlink_t *ml, int index, microlink_pe
     return ESP_OK;
 }
 
+int microlink_get_parked_peer_slots(const microlink_t *ml) {
+    return ml ? ml_wg_mgr_parked_slots() : 0;
+}
+
+esp_err_t microlink_get_parked_peer_info(const microlink_t *ml, int index,
+                                         microlink_parked_peer_info_t *info) {
+    if (!ml || !info || index < 0 || index >= ml_wg_mgr_parked_slots()) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ml_wg_mgr_parked_get(index, info) ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
 esp_err_t microlink_get_diag(const microlink_t *ml, microlink_diag_t *out) {
     if (!ml || !out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));

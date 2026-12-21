@@ -918,6 +918,30 @@ static void park_peer_slot(const ml_peer_t *p) {
     park_record(&rec);
 }
 
+int ml_wg_mgr_parked_slots(void) {
+    return ML_PARKED_MAX > 0 ? ML_PARKED_MAX : 0;
+}
+
+bool ml_wg_mgr_parked_get(int index, microlink_parked_peer_info_t *out) {
+    if (!s_parked || index < 0 || index >= ML_PARKED_MAX) return false;
+    const ml_parked_peer_t *e = &s_parked[index];
+    if (!e->used) return false;
+    memset(out, 0, sizeof(*out));
+    out->vpn_ip = e->vpn_ip;
+    memcpy(out->hostname, e->hostname, sizeof(out->hostname));
+    out->hostname[sizeof(out->hostname) - 1] = '\0';
+    out->online = e->online;
+    out->is_exit_node = e->is_exit_node;
+    out->subnet_route_count = e->route_count;
+    if (out->subnet_route_count > MICROLINK_MAX_PEER_ROUTES)
+        out->subnet_route_count = MICROLINK_MAX_PEER_ROUTES;
+    for (int k = 0; k < out->subnet_route_count; k++) {
+        out->subnet_routes[k].network = e->route_net[k];
+        out->subnet_routes[k].prefix_len = e->route_len[k];
+    }
+    return e->used;     /* unparked while copying: not reported */
+}
+
 static void unpark_peer(const ml_peer_update_t *u) {
     int i = parked_find(u);
     if (i >= 0) s_parked[i].used = false;
