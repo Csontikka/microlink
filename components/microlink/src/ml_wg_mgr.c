@@ -1538,8 +1538,9 @@ static void process_peer_updates(microlink_t *ml) {
             s_list_open = false;            /* evictions are allowed again */
             /* A full list that no longer names a parked peer: it has left.
              * Only when coord says every listed peer arrived: a lost ADD
-             * would otherwise drop a live member. The NVS entry is kept;
-             * the cache's LRU ages it out. Before the held-back peers are
+             * would otherwise drop a live member. Its NVS entry goes too,
+             * like the #32 sweep's: kept, a revoked peer would come back
+             * from the cache at the next boot. Before the held-back peers are
              * added: a table peer they evict is parked unmarked, and every
              * table peer is listed (the sweep removed the others). */
             bool applied = was_open && s_list_authoritative && update->authoritative;
@@ -1548,6 +1549,7 @@ static void process_peer_updates(microlink_t *ml) {
                     if (!s_parked[i].used || s_parked[i].seen) continue;
                     ESP_LOGI(TAG, "Parked peer %s not in netmap — dropped",
                              s_parked[i].hostname);
+                    ml_peer_nvs_remove(s_parked[i].public_key);
                     s_parked[i].used = false;
                 }
             }
