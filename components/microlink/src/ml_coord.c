@@ -1797,7 +1797,11 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
 
 static uint32_t s_peer_list_seq;   /* last list sequence number handed out */
 
-static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
+/* peers_requested: the response answers a MapRequest without OmitPeers (the
+ * first, non-streaming one), so a missing "Peers" means an empty tailnet. The
+ * long-poll asks with OmitPeers=true, and its responses may leave "Peers"
+ * out although the tailnet has peers. */
+static void parse_peers_from_map_response(microlink_t *ml, cJSON *root, bool peers_requested) {
     uint32_t list_seq = 0;
     bool list_open = false;
     bool list_complete = false;     /* every listed peer reached wg_mgr */
@@ -2200,7 +2204,7 @@ check_removed:
     if (authoritative && self_expired) {
         ESP_LOGW(TAG, "Peer list with an expired node key — not counted as applied");
     }
-    bool empty_netmap = !peers && intact && !self_expired &&
+    bool empty_netmap = peers_requested && !peers && intact && !self_expired &&
                         cJSON_GetObjectItem(root, "Node") && !removed && !patches;
     if (list_open) {
         if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied, list_seq) && applied) {
@@ -3032,7 +3036,7 @@ static int do_map_exchange(microlink_t *ml, ml_noise_state_t *noise, bool send_r
     }
 
     /* Parse peers */
-    parse_peers_from_map_response(ml, map_json);
+    parse_peers_from_map_response(ml, map_json, true);
 
     /* Parse the DERPMap (regions + nodes) and refresh the netcheck /
      * home-region policy — logic shared with the streaming long-poll path
@@ -3262,7 +3266,7 @@ static void apply_long_poll_map(microlink_t *ml, cJSON *update_json) {
     }
 
     /* Parse peer updates */
-    parse_peers_from_map_response(ml, update_json);
+    parse_peers_from_map_response(ml, update_json, false);
 
     /* The DERPMap can arrive on the stream too - Headscale >= 0.26 delivers the ENTIRE initial
      * netmap here (the non-streaming fetch returns an empty body, see do_map_exchange). Parse it
