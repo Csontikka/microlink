@@ -687,6 +687,11 @@ static int find_peer_by_node_id(microlink_t *ml, uint64_t node_id) {
     return -1;
 }
 
+/* One size for both tables: a microlink peer holds at most one WireGuard
+ * slot, and wg_peer_index is checked against WIREGUARD_MAX_PEERS. */
+_Static_assert(WIREGUARD_MAX_PEERS == ML_MAX_PEERS,
+               "WIREGUARD_MAX_PEERS must equal CONFIG_ML_MAX_PEERS");
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */

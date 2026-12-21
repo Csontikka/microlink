@@ -37,9 +37,22 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
-// Peers are allocated statically inside the device structure to avoid malloc
-// Increased from 1 to support multiple Tailscale peers (10 peers for larger networks)
+// Peers are allocated statically inside the device structure to avoid malloc.
+// The size follows microlink's peer table (CONFIG_ML_MAX_PEERS): each microlink
+// peer owns at most one WireGuard slot, so a smaller value here silently caps
+// the table and a larger one only wastes RAM. Under ESP-IDF every component
+// sees sdkconfig.h; a build without it (or without the option, e.g. ESPHome,
+// where ml_config_override.h supplies 16) gets the same default as microlink.
+#if defined(__has_include)
+#if __has_include("sdkconfig.h")
+#include "sdkconfig.h"
+#endif
+#endif
+#ifdef CONFIG_ML_MAX_PEERS
+#define WIREGUARD_MAX_PEERS CONFIG_ML_MAX_PEERS
+#else
 #define WIREGUARD_MAX_PEERS 16
+#endif
 #define WIREGUARD_MAX_SRC_IPS 2
 
 // Per device limit on accepting (valid) initiation requests - per peer
