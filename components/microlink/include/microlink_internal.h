@@ -385,6 +385,11 @@ typedef struct {
      * insertion until the first MapResponse field clears it. */
     bool online;
 
+    /* Listed in a netmap during this run. false for a peer restored from the
+     * NVS cache until the control plane lists it: such a peer is the second
+     * choice for eviction when the table is full (evict_offline_peer). */
+    bool netmap_confirmed;
+
     /* Tailscale NodeID — primary key for PeersChangedPatch deltas, which
      * normally carry only NodeID (Key is only sent on key rotation). 0 means
      * we have not seen an ID for this peer yet. */

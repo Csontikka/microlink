@@ -692,6 +692,58 @@ static int find_peer_by_node_id(microlink_t *ml, uint64_t node_id) {
 _Static_assert(WIREGUARD_MAX_PEERS == ML_MAX_PEERS,
                "WIREGUARD_MAX_PEERS must equal CONFIG_ML_MAX_PEERS");
 
+/* Table-full fallback for an online peer (2026-12-21). The slots used to stay
+ * with whoever got them first: peers restored from the NVS cache at boot and
+ * peers that went offline long ago kept the table full, and a peer that came
+ * online later was never added ("Peer table full"). The official client has no
+ * such limit, so the closest match is to give the slot to the peer that can
+ * actually be reached.
+ *
+ * Candidates, best first:
+ *   1. offline according to the netmap (Online=false),
+ *   2. restored from the NVS cache and not yet listed in a netmap this run --
+ *      the cache assumes them online, but nothing has confirmed it.
+ * Within a class the one with the oldest activity goes. The priority peer and
+ * the configured exit node are never evicted.
+ *
+ * The NVS cache entry is kept: the peer is still a tailnet member, only not
+ * reachable now. It comes back with the next netmap that lists it, if a slot
+ * is free or held by an offline peer then. Returns the freed slot or -1. */
+static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
+    int evict_idx = -1, evict_class = 3;
+    uint64_t evict_activity = UINT64_MAX;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *q = &ml->peers[i];
+        if (!q->active) continue;
+        if (ml->config.priority_peer_ip != 0 && q->vpn_ip == ml->config.priority_peer_ip) continue;
+        if (ml->config.exit_node_ip != 0 && q->vpn_ip == ml->config.exit_node_ip) continue;
+        int cls;
+        if (!q->online) cls = 1;
+        else if (!q->netmap_confirmed) cls = 2;
+        else continue;
+        uint64_t activity = q->last_send_ms;
+        if (q->last_pong_recv_ms > activity) activity = q->last_pong_recv_ms;
+        if (cls < evict_class || (cls == evict_class && activity < evict_activity)) {
+            evict_class = cls;
+            evict_activity = activity;
+            evict_idx = i;
+        }
+    }
+    if (evict_idx < 0) return -1;
+
+    ml_peer_t *e = &ml->peers[evict_idx];
+    char evict_ip[16];
+    microlink_ip_to_str(e->vpn_ip, evict_ip);
+    ESP_LOGI(TAG, "Peer table full: %s peer %s (%s) makes room for online peer %s",
+             evict_class == 1 ? "offline" : "unconfirmed cached",
+             e->hostname, evict_ip, update->hostname);
+    if (e->wg_peer_index >= 0 && ml->wg_netif) {
+        wireguardif_remove_peer((struct netif *)ml->wg_netif, e->wg_peer_index);
+    }
+    e->active = false;
+    return evict_idx;
+}
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
@@ -704,14 +756,15 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     if (idx >= 0) {
         ESP_LOGI(TAG, "Updating existing peer %s (idx=%d)", update->hostname, idx);
     } else {
-        /* Find free slot */
-        idx = -1;
+        /* Find a free slot. The table holds at most config.max_peers active
+         * peers (clamped to ML_MAX_PEERS at init); the array itself is sized
+         * for the build maximum. */
+        int active_n = 0, free_idx = -1;
         for (int i = 0; i < ML_MAX_PEERS; i++) {
-            if (!ml->peers[i].active) {
-                idx = i;
-                break;
-            }
+            if (ml->peers[i].active) active_n++;
+            else if (free_idx < 0) free_idx = i;
         }
+        idx = (active_n < ml->config.max_peers) ? free_idx : -1;
 
         /* Peer table full — evict LRU non-priority peer if incoming peer is priority */
         if (idx < 0 && ml->config.priority_peer_ip != 0 &&
@@ -743,9 +796,15 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             }
         }
 
+        /* Peer table full — an online peer takes the slot of an offline one */
+        if (idx < 0) {
+            bool incoming_online = update->has_online ? update->online : true;
+            if (incoming_online) idx = evict_offline_peer(ml, update);
+        }
+
         if (idx < 0) {
             ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s",
-                     ML_MAX_PEERS, update->hostname);
+                     ml->config.max_peers, update->hostname);
             return -1;
         }
         if (idx >= ml->peer_count) {
@@ -761,6 +820,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->hostname[sizeof(p->hostname) - 1] = '\0';
     p->derp_region = update->derp_region;
     p->active = true;
+    p->netmap_confirmed = true;
 
     /* Copy endpoints */
     p->endpoint_count = update->endpoint_count;
@@ -2371,7 +2431,7 @@ void ml_wg_mgr_task(void *arg) {
     memset(pending_probes, 0, sizeof(pending_probes));
 
     /* Load cached peers from NVS for fast boot */
-    int cached = ml_peer_nvs_load_all(ml->peers, ML_MAX_PEERS);
+    int cached = ml_peer_nvs_load_all(ml->peers, ml->config.max_peers);
     if (cached > 0) {
         ml->peer_count = cached;
         ESP_LOGI(TAG, "Pre-loaded %d cached peers from NVS", cached);
