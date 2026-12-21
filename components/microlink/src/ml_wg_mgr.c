@@ -1341,6 +1341,30 @@ static bool defer_peer_add(microlink_t *ml, ml_peer_update_t *update) {
     return true;
 }
 
+/* A slot became free, or a table peer went offline (and is now evictable):
+ * the most recently parked online peer is added through the normal path,
+ * with eviction if the table is full. Without this it waited for an
+ * Online=true patch or the next full netmap. Not while a list is open: its
+ * END takes care of it. Returns true if the peer got a slot. */
+static bool admit_parked_online(microlink_t *ml) {
+    if (!s_parked || s_list_open) return false;
+    int best = -1;
+    for (int i = 0; i < ML_PARKED_MAX; i++) {
+        const ml_parked_peer_t *e = &s_parked[i];
+        if (!e->used || !e->online) continue;
+        if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
+    }
+    if (best < 0) return false;
+    ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
+    if (!u) return false;
+    parked_to_update(&s_parked[best], u);
+    ESP_LOGI(TAG, "Parked online peer %s takes the free slot", u->hostname);
+    process_peer_add(ml, u);
+    bool added = find_peer_by_key(ml, u->public_key) >= 0;
+    free(u);
+    return added;
+}
+
 static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* PeersRemoved identifies the peer by NodeID (#42); the authoritative
      * sweep and the legacy nodekey form identify it by public key. */
@@ -1381,6 +1405,8 @@ static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     while (ml->peer_count > 0 && !ml->peers[ml->peer_count - 1].active) {
         ml->peer_count--;
     }
+
+    admit_parked_online(ml);
 }
 
 static void process_peer_updates(microlink_t *ml) {
@@ -1421,6 +1447,10 @@ static void process_peer_updates(microlink_t *ml) {
                 }
             }
             s_list_authoritative = false;
+            /* Slots the list freed go to parked online peers. */
+            for (int n = 0; n < ML_PARKED_MAX && !peer_table_full(ml); n++) {
+                if (!admit_parked_online(ml)) break;
+            }
             break;
         }
         case ML_PEER_UPDATE_ENDPOINT:
@@ -1460,6 +1490,10 @@ static void process_peer_updates(microlink_t *ml) {
                     ESP_LOGI(TAG, "Peer patched: %s (NodeID=%llu eps=%d derp=%d online=%d)",
                              p->hostname, (unsigned long long)p->node_id,
                              p->endpoint_count, p->derp_region, p->online);
+                    /* Went offline: a parked online peer may take its slot. */
+                    if (update->has_online && !update->online) {
+                        admit_parked_online(ml);
+                    }
                 } else if ((idx = parked_find(update)) >= 0) {
                     ml_parked_peer_t *r = &s_parked[idx];
                     if (update->endpoint_count > 0) parked_set_endpoints(r, update);
