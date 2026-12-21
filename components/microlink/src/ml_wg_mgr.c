@@ -1027,6 +1027,7 @@ static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
  * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
  * parked online peer. */
 static bool s_peer_went_offline;
+static int  s_list_parked_n;    /* list entries parked for want of a slot */
 static bool s_list_open;        /* defined with the held-back adds below */
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
@@ -1101,7 +1102,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             /* Not lost: the caller parks it (with parking turned off,
              * it waits for the next full netmap). */
             if (ML_PARKED_MAX > 0) {
-                ESP_LOGI(TAG, "Peer table full (%d slots), cannot add %s",
+                /* Once per peer of every netmap on a large tailnet: debug
+                 * level; the list's close logs one summary line. */
+                ESP_LOGD(TAG, "Peer table full (%d slots), cannot add %s",
                          ml->config.max_peers, update->hostname);
             } else {
                 if (peer_warn_due(&s_warn_table_full_ms)) {
@@ -1374,7 +1377,10 @@ static bool admit_parked_online(microlink_t *ml);
 static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, bool listed) {
     s_peer_went_offline = false;
     int r = add_peer(ml, update);
-    if (r == -2) park_update(update, listed);
+    if (r == -2) {
+        park_update(update, listed);
+        if (listed) s_list_parked_n++;
+    }
     /* Got a slot, or the allowlist refuses it: either way not parked. A
      * refused peer is no route of this router; a new entry that the
      * allowlist accepts parks it again. */
@@ -1505,6 +1511,11 @@ static bool admit_parked_online(microlink_t *ml) {
  * newest first, the ones the list parked included. Stops when no slot can
  * be had; an evicted peer is parked offline, so it is not picked again. */
 static void admit_all_parked(microlink_t *ml) {
+    if (s_list_parked_n > 0) {
+        ESP_LOGI(TAG, "Peer list: %d peer(s) parked, table full (%d slots)",
+                 s_list_parked_n, ml->config.max_peers);
+        s_list_parked_n = 0;
+    }
     for (int n = 0; n < ML_PARKED_MAX; n++) {
         if (!admit_parked_online(ml)) break;
     }
