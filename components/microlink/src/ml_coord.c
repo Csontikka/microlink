@@ -1780,7 +1780,21 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 /* Defined below with the long-poll reader; both map paths share one framed stream. */
 static void lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len);
 
+/* Queue an ML_PEER_LIST_BEGIN / ML_PEER_LIST_END marker for wg_mgr. */
+static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritative) {
+    ml_peer_update_t *m = ml_psram_calloc(1, sizeof(ml_peer_update_t));
+    if (!m) return false;
+    m->action = action;
+    m->authoritative = authoritative;
+    if (xQueueSend(ml->peer_update_queue, &m, pdMS_TO_TICKS(100)) != pdTRUE) {
+        free(m);
+        return false;
+    }
+    return true;
+}
+
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
+    bool list_open = false;
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
      *   "PeersChanged" - Incremental updates (Stream=true long-poll)
@@ -1810,6 +1824,8 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
     int count = cJSON_GetArraySize(peers);
     ESP_LOGI(TAG, "MapResponse: %d peers", count);
+
+    list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative);
 
     /* #32 sweep: any table entry whose nodekey is absent from an
      * authoritative list gets queued for removal. This is what makes ACL
@@ -2130,6 +2146,8 @@ check_removed:
             }
         }
     }
+
+    if (list_open) queue_peer_list_marker(ml, ML_PEER_LIST_END, false);
 }
 
 /* Add Endpoints + EndpointTypes arrays to a MapRequest JSON object.

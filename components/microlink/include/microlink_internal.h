@@ -276,6 +276,10 @@ typedef struct {
         ML_PEER_ADD,
         ML_PEER_REMOVE,
         ML_PEER_UPDATE_ENDPOINT,
+        /* Bracket the peers of one MapResponse (Peers / PeersChanged and the
+         * PeersRemoved / PeersChangedPatch that follow). No peer data. */
+        ML_PEER_LIST_BEGIN,
+        ML_PEER_LIST_END,
     } action;
     uint32_t vpn_ip;
     uint8_t public_key[32];
@@ -304,6 +308,9 @@ typedef struct {
      * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
     bool has_node_id;
     uint64_t node_id;
+    /* ML_PEER_LIST_BEGIN only: the list is a full "Peers" list, so a peer
+     * missing from it has left the tailnet. */
+    bool authoritative;
 } ml_peer_update_t;
 
 /* ============================================================================
