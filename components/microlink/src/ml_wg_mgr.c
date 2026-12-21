@@ -1612,6 +1612,16 @@ static void process_peer_updates(microlink_t *ml) {
             s_list_authoritative = false;
             flush_deferred_adds(ml);
             admit_all_parked(ml);
+            /* Stack margin after the heaviest path (a full table, with
+             * evictions and admissions): logged once per boot. */
+            {
+                static bool stack_logged;
+                if (!stack_logged && peer_table_full(ml)) {
+                    stack_logged = true;
+                    ESP_LOGI(TAG, "wg_mgr stack free min %u B (after a full-table netmap)",
+                             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+                }
+            }
             /* A full netmap, every entry of it delivered: the table now holds
              * this session's peers and routes. Counted after the table is
              * ordered (microlink_netmaps_applied() is read by other tasks). */
