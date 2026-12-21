@@ -158,6 +158,12 @@ void ml_peer_nvs_deinit(void) {
     }
 }
 
+/* How many clock ticks ago an entry was used. Modulo 2^16, so it stays
+ * right when the 16-bit clock wraps between two renumberings. */
+static uint16_t lru_age(uint16_t counter) {
+    return (uint16_t)(s_table->lru_clock - counter);
+}
+
 esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     if (!s_initialized || !peer || !s_table) return ESP_ERR_INVALID_STATE;
 
@@ -239,11 +245,15 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
         s_table->entries[slot] = entry;
         s_table->count++;
     } else {
-        /* LRU eviction: find entry with lowest lru_counter */
+        /* LRU eviction: the entry with the greatest age, counted back from
+         * the clock modulo 2^16 (correct across a wrap as well) */
         int lru_idx = 0;
         uint16_t min_lru = s_table->entries[0].lru_counter;
+        uint16_t max_age = lru_age(s_table->entries[0].lru_counter);
         for (int i = 1; i < s_table->count; i++) {
-            if (s_table->entries[i].lru_counter < min_lru) {
+            uint16_t age = lru_age(s_table->entries[i].lru_counter);
+            if (age > max_age) {
+                max_age = age;
                 min_lru = s_table->entries[i].lru_counter;
                 lru_idx = i;
             }
@@ -267,7 +277,7 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
     if (!s_initialized || !peers || !s_table) return 0;
     if (s_table->count == 0) return 0;
 
-    /* The most recently used entries first (highest lru_counter). The cache
+    /* The most recently used entries first (smallest age, see lru_age()). The cache
      * holds more peers than the table; taking them in table order loaded
      * whichever came first, often peers not seen for a long time. */
     bool *taken = calloc(s_table->count, sizeof(bool));
@@ -278,7 +288,8 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
         int i = -1;
         for (int j = 0; j < s_table->count; j++) {
             if (taken[j] || s_table->entries[j].vpn_ip == 0) continue;
-            if (i < 0 || s_table->entries[j].lru_counter > s_table->entries[i].lru_counter) i = j;
+            if (i < 0 || lru_age(s_table->entries[j].lru_counter) <
+                         lru_age(s_table->entries[i].lru_counter)) i = j;
         }
         if (i < 0) break;
         taken[i] = true;
