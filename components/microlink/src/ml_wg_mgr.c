@@ -818,7 +818,11 @@ static void parked_from_peer(ml_parked_peer_t *r, const ml_peer_t *p) {
         r->route_len[k] = p->subnet_routes[k].prefix_len;
     }
     r->derp_region = p->derp_region;
-    r->online = p->online;
+    /* A cached peer no netmap has confirmed is parked as offline: its state
+     * is unknown, and parking it as online would let admit_parked_online()
+     * bring it straight back, evicting the next one. The next list gives
+     * its real state. */
+    r->online = p->online && p->netmap_confirmed;
     r->is_exit_node = p->is_exit_node;
 }
 
@@ -972,6 +976,12 @@ static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
     return evict_idx;
 }
 
+/* Set by add_peer() when a listed peer already in the table goes from
+ * online to offline (a full PeersChanged entry instead of a patch, as the
+ * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
+ * parked online peer. */
+static bool s_peer_went_offline;
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
@@ -1102,7 +1112,9 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Liveness flag from control plane. has_online=false means the field was
      * absent in this MapResponse; default to true rather than offline so a
      * silent control plane doesn't grey out the whole peer list. */
+    bool was_online = !new_slot && p->online;
     p->online = update->has_online ? update->online : true;
+    if (was_online && !p->online) s_peer_went_offline = true;
     if (update->has_node_id) {
         p->node_id = update->node_id;
     }
@@ -1294,10 +1306,21 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
  * the parked list. */
 static bool s_list_authoritative;
 
+static bool admit_parked_online(microlink_t *ml);
+
 static void process_peer_add(microlink_t *ml, const ml_peer_update_t *update) {
+    s_peer_went_offline = false;
     int r = add_peer(ml, update);
     if (r == -2) park_update(update);
     else if (r >= 0) unpark_peer(update);
+    /* A table peer went offline through a full entry: it is evictable now.
+     * The peer admitted here is new to the table, so it cannot set the
+     * flag again; an evicted peer is parked, which admits nothing. While a
+     * list is open admit_parked_online() does nothing; END covers it. */
+    if (s_peer_went_offline) {
+        s_peer_went_offline = false;
+        admit_parked_online(ml);
+    }
 }
 
 /* New peers held back to the end of their list (2026-12-21). Within one
@@ -1447,8 +1470,11 @@ static void process_peer_updates(microlink_t *ml) {
                 }
             }
             s_list_authoritative = false;
-            /* Slots the list freed go to parked online peers. */
-            for (int n = 0; n < ML_PARKED_MAX && !peer_table_full(ml); n++) {
+            /* Parked online peers take the slots the list freed, and those
+             * of table peers it showed offline (through the eviction rule).
+             * Stops at the first one that finds no slot; an evicted peer is
+             * parked offline, so it is not picked again. */
+            for (int n = 0; n < ML_PARKED_MAX; n++) {
                 if (!admit_parked_online(ml)) break;
             }
             break;
