@@ -753,9 +753,11 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
 
     /* Check if peer already exists */
     int idx = find_peer_by_key(ml, update->public_key);
+    bool new_slot = false;
     if (idx >= 0) {
         ESP_LOGI(TAG, "Updating existing peer %s (idx=%d)", update->hostname, idx);
     } else {
+        new_slot = true;
         /* Find a free slot. The table holds at most config.max_peers active
          * peers (clamped to ML_MAX_PEERS at init); the array itself is sized
          * for the build maximum. */
@@ -813,6 +815,11 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     }
 
     ml_peer_t *p = &ml->peers[idx];
+    /* A slot taken by a new peer starts clean. Not every field is set
+     * below: a reused slot (freed, or evicted a moment ago) kept the old
+     * peer's last_init_handshake_ms and last_derp_attempt_ms, which held
+     * back the new peer's first handshake by up to 30 s. */
+    if (new_slot) memset(p, 0, sizeof(*p));
     p->vpn_ip = update->vpn_ip;
     memcpy(p->public_key, update->public_key, 32);
     memcpy(p->disco_key, update->disco_key, 32);
