@@ -280,6 +280,10 @@ typedef struct {
          * PeersRemoved / PeersChangedPatch that follow). No peer data. */
         ML_PEER_LIST_BEGIN,
         ML_PEER_LIST_END,
+        /* A full netmap is in the table without a list of its own: an empty
+         * tailnet ("Node" but no "Peers"), or the retry of a count whose
+         * ML_PEER_LIST_END could not be queued. Never sweeps parked peers. */
+        ML_PEER_NETMAP_EMPTY,
     } action;
     uint32_t vpn_ip;
     uint8_t public_key[32];
@@ -582,6 +586,12 @@ struct microlink_s {
     /* Peers (owned exclusively by wg_mgr task) */
     ml_peer_t peers[ML_MAX_PEERS];
     int peer_count;
+    /* Full netmaps applied to the peer table (microlink_netmaps_applied()).
+     * Written by wg_mgr only. */
+    volatile uint32_t netmaps_applied;
+    /* coord: the count marker of an applied netmap could not be queued; it
+     * is sent with the next MapResponse. */
+    bool netmap_count_pending;
 
     /* STUN results (written by coord, read by coord only) */
     uint32_t stun_public_ip;

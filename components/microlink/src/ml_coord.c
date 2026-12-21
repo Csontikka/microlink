@@ -1786,7 +1786,7 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
     if (!m) return false;
     m->action = action;
     m->authoritative = authoritative;
-    if (xQueueSend(ml->peer_update_queue, &m, pdMS_TO_TICKS(100)) != pdTRUE) {
+    if (xQueueSend(ml->peer_update_queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE) {
         free(m);
         return false;
     }
@@ -1796,6 +1796,15 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     bool list_open = false;
     bool list_complete = false;     /* every listed peer reached wg_mgr */
+    /* Cleared when any other entry of this response (a sweep removal, a
+     * PeersRemoved entry, a patch) is lost on its way to wg_mgr: the table
+     * then lacks part of it, and the response does not count as applied. */
+    bool intact = true;
+
+    if (ml->netmap_count_pending &&
+        queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false)) {
+        ml->netmap_count_pending = false;
+    }
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
      *   "PeersChanged" - Incremental updates (Stream=true long-poll)
@@ -1858,13 +1867,14 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             if (present) continue;
 
             ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!rm) continue;
+            if (!rm) { intact = false; continue; }
             rm->action = ML_PEER_REMOVE;
             memcpy(rm->public_key, ml->peers[i].public_key, 32);
             ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
                      ml->peers[i].hostname);
             if (xQueueSend(ml->peer_update_queue, &rm, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(rm);
+                intact = false;
             } else {
                 swept++;
             }
@@ -2051,7 +2061,7 @@ check_removed:
             if (!cJSON_IsNumber(key_item) && !key_item->valuestring) continue;
 
             ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!update) continue;
+            if (!update) { intact = false; continue; }
 
             update->action = ML_PEER_REMOVE;
 
@@ -2074,6 +2084,7 @@ check_removed:
 
             if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(update);
+                intact = false;
             }
         }
     }
@@ -2091,7 +2102,7 @@ check_removed:
             if (!cJSON_IsObject(patch)) continue;
 
             ml_peer_update_t *update = ml_psram_calloc(1, sizeof(ml_peer_update_t));
-            if (!update) continue;
+            if (!update) { intact = false; continue; }
             update->action = ML_PEER_UPDATE_ENDPOINT;
 
             /* NodeID is the primary peer key in PeersChangedPatch. */
@@ -2154,11 +2165,27 @@ check_removed:
 
             if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
                 free(update);
+                intact = false;
             }
         }
     }
 
-    if (list_open) queue_peer_list_marker(ml, ML_PEER_LIST_END, authoritative && list_complete);
+    /* Applied in full: a full list, every entry of the response queued.
+     * ML_PEER_LIST_END carries it, so wg_mgr counts the netmap once the
+     * entries ahead of the marker are in the table. An empty tailnet sends
+     * "Node" without "Peers" and counts through ML_PEER_NETMAP_EMPTY. */
+    bool applied = authoritative && list_complete && intact;
+    bool empty_netmap = !peers && intact && cJSON_GetObjectItem(root, "Node") &&
+                        !removed && !patches;
+    if (list_open) {
+        if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied) && applied) {
+            ml->netmap_count_pending = true;
+        }
+    } else if (applied || empty_netmap) {
+        if (!queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false)) {
+            ml->netmap_count_pending = true;
+        }
+    }
 }
 
 /* Add Endpoints + EndpointTypes arrays to a MapRequest JSON object.

@@ -254,6 +254,14 @@ bool microlink_wg_has_peer_ip(struct netif *wg_netif, uint32_t ip_nbo);
 int microlink_get_peer_count(const microlink_t *ml);
 
 /**
+ * @brief Number of full netmaps applied to the peer table by this instance
+ *
+ * 0 until the first netmap of the session is in the table: before that, the
+ * peers may be the NVS cache of an earlier session, which holds no routes.
+ */
+uint32_t microlink_netmaps_applied(const microlink_t *ml);
+
+/**
  * @brief Get peer info by index
  * @param ml Handle
  * @param index Peer index (0 to peer_count-1)

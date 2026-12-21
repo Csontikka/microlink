@@ -1489,7 +1489,8 @@ static void process_peer_updates(microlink_t *ml) {
              * Only when coord says every listed peer arrived: a lost ADD
              * would otherwise drop a live member. The NVS entry is kept;
              * the cache's LRU ages it out. */
-            if (was_open && s_list_authoritative && update->authoritative && s_parked) {
+            bool applied = was_open && s_list_authoritative && update->authoritative;
+            if (applied && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) {
                     if (!s_parked[i].used || s_parked[i].seen) continue;
                     ESP_LOGI(TAG, "Parked peer %s not in netmap — dropped",
@@ -1505,8 +1506,28 @@ static void process_peer_updates(microlink_t *ml) {
             for (int n = 0; n < ML_PARKED_MAX; n++) {
                 if (!admit_parked_online(ml)) break;
             }
+            /* A full netmap, every entry of it delivered: the table now holds
+             * this session's peers and routes. Counted after the table is
+             * ordered (microlink_netmaps_applied() is read by other tasks). */
+            if (applied) {
+                __sync_synchronize();
+                ml->netmaps_applied++;
+            }
             break;
         }
+        case ML_PEER_NETMAP_EMPTY:
+            /* Sent without a list of its own; an open list here is one whose
+             * END was not queued (coord retries the count with this marker):
+             * its peers are all queued ahead of it, so close it first. It
+             * does not count as authoritative for the parked list. */
+            if (s_list_open) {
+                flush_deferred_adds(ml);
+                s_list_open = false;
+                s_list_authoritative = false;
+            }
+            __sync_synchronize();
+            ml->netmaps_applied++;
+            break;
         case ML_PEER_UPDATE_ENDPOINT:
             /* Delta from PeersChangedPatch. Look up by NodeID first (the
              * canonical key in PeerChange), fall back to nodekey when the

@@ -729,6 +729,10 @@ esp_err_t microlink_rebind(microlink_t *ml) {
     return ESP_OK;
 }
 
+uint32_t microlink_netmaps_applied(const microlink_t *ml) {
+    return ml ? ml->netmaps_applied : 0;
+}
+
 int microlink_get_peer_count(const microlink_t *ml) {
     return ml ? ml->peer_count : 0;
 }
