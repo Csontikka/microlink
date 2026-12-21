@@ -1781,11 +1781,13 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 static void lp_acc_append(microlink_t *ml, const uint8_t *data, size_t len);
 
 /* Queue an ML_PEER_LIST_BEGIN / ML_PEER_LIST_END marker for wg_mgr. */
-static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritative) {
+static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritative,
+                                   uint32_t list_seq) {
     ml_peer_update_t *m = ml_psram_calloc(1, sizeof(ml_peer_update_t));
     if (!m) return false;
     m->action = action;
     m->authoritative = authoritative;
+    m->list_seq = list_seq;
     if (xQueueSend(ml->peer_update_queue, &m, pdMS_TO_TICKS(1000)) != pdTRUE) {
         free(m);
         return false;
@@ -1793,7 +1795,10 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
     return true;
 }
 
+static uint32_t s_peer_list_seq;   /* last list sequence number handed out */
+
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
+    uint32_t list_seq = 0;
     bool list_open = false;
     bool list_complete = false;     /* every listed peer reached wg_mgr */
     /* Cleared when any other entry of this response (a sweep removal, a
@@ -1802,7 +1807,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     bool intact = true;
 
     if (ml->netmap_count_pending &&
-        queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false)) {
+        queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
         ml->netmap_count_pending = false;
     }
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
@@ -1835,7 +1840,9 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     int count = cJSON_GetArraySize(peers);
     ESP_LOGI(TAG, "MapResponse: %d peers", count);
 
-    list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative);
+    if (++s_peer_list_seq == 0) s_peer_list_seq = 1;
+    list_seq = s_peer_list_seq;
+    list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative, list_seq);
     int queued = 0;
 
     /* #32 sweep: any table entry whose nodekey is absent from an
@@ -1869,6 +1876,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             ml_peer_update_t *rm = ml_psram_calloc(1, sizeof(ml_peer_update_t));
             if (!rm) { intact = false; continue; }
             rm->action = ML_PEER_REMOVE;
+            rm->list_seq = list_seq;
             memcpy(rm->public_key, ml->peers[i].public_key, 32);
             ESP_LOGI(TAG, "Peer sweep: %s not in authoritative netmap — removing",
                      ml->peers[i].hostname);
@@ -1891,6 +1899,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         if (!update) continue;
 
         update->action = ML_PEER_ADD;
+        update->list_seq = list_seq;
 
         /* NodeID — Tailscale int64 wire ID. Needed so PeersChangedPatch
          * deltas (which key off ID, not nodekey) can find the peer slot. */
@@ -2178,11 +2187,11 @@ check_removed:
     bool empty_netmap = !peers && intact && cJSON_GetObjectItem(root, "Node") &&
                         !removed && !patches;
     if (list_open) {
-        if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied) && applied) {
+        if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied, list_seq) && applied) {
             ml->netmap_count_pending = true;
         }
     } else if (applied || empty_netmap) {
-        if (!queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false)) {
+        if (!queue_peer_list_marker(ml, ML_PEER_NETMAP_EMPTY, false, 0)) {
             ml->netmap_count_pending = true;
         }
     }

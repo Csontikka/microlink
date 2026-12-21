@@ -1408,8 +1408,11 @@ static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, boo
 static ml_peer_update_t *s_deferred[ML_DEFERRED_ADD_MAX > 0 ? ML_DEFERRED_ADD_MAX : 1];
 static int s_deferred_count;
 static bool s_list_open;
-static uint64_t s_list_open_ms;
+static uint64_t s_list_open_ms;     /* last own entry of the open list */
+static uint64_t s_list_begin_ms;    /* its BEGIN */
+static uint32_t s_list_seq;         /* its sequence number */
 #define ML_LIST_END_TIMEOUT_MS 5000
+#define ML_LIST_MAX_OPEN_MS    30000
 
 static bool peer_table_full(const microlink_t *ml) {
     int active_n = 0;
@@ -1569,9 +1572,14 @@ static void process_peer_updates(microlink_t *ml) {
     ml_peer_update_t *update;
     while (xQueueReceive(ml->peer_update_queue, &update, 0) == pdTRUE) {
         if (!update) continue;
-        /* The end-of-list timeout counts from the last element received,
-         * not from BEGIN: a long list arriving slowly is not cut short. */
-        if (s_list_open) s_list_open_ms = ml_get_time_ms();
+        /* The end-of-list timeout counts from the open list's last own
+         * entry (its ADDs and sweep removals, tagged by coord with the
+         * list's sequence number), not from BEGIN: a long list arriving
+         * slowly is not cut short. Entries of later responses (patches,
+         * PeersRemoved) carry 0 and do not extend it. */
+        if (s_list_open && update->list_seq != 0 && update->list_seq == s_list_seq) {
+            s_list_open_ms = ml_get_time_ms();
+        }
         switch (update->action) {
         case ML_PEER_ADD:
             /* A parked peer this list names is marked at once: if it is
@@ -1593,7 +1601,8 @@ static void process_peer_updates(microlink_t *ml) {
                 admit_all_parked(ml);
             }
             s_list_open = true;
-            s_list_open_ms = ml_get_time_ms();
+            s_list_open_ms = s_list_begin_ms = ml_get_time_ms();
+            s_list_seq = update->list_seq;
             s_list_authoritative = update->authoritative;
             if (s_list_authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) s_parked[i].seen = false;
@@ -1734,9 +1743,13 @@ static void process_peer_updates(microlink_t *ml) {
     /* A list whose END never came (its allocation or queue send failed):
      * the held peers are added after ML_LIST_END_TIMEOUT_MS instead of at
      * the next list. The list does not count as complete. */
-    if (s_list_open && ml_get_time_ms() - s_list_open_ms > ML_LIST_END_TIMEOUT_MS) {
-        ESP_LOGW(TAG, "Peer list end not received in %d ms — closing the list",
-                 ML_LIST_END_TIMEOUT_MS);
+    /* A hard cap from BEGIN as well, should the list's own entries keep
+     * trickling in. */
+    uint64_t now_ms = ml_get_time_ms();
+    if (s_list_open && (now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS ||
+                        now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS)) {
+        ESP_LOGW(TAG, "Peer list end not received (%d ms quiet / %d ms open) — closing the list",
+                 ML_LIST_END_TIMEOUT_MS, ML_LIST_MAX_OPEN_MS);
         s_list_open = false;
         flush_deferred_adds(ml);
         s_list_authoritative = false;

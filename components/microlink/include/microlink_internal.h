@@ -316,6 +316,12 @@ typedef struct {
      * from it has left the tailnet. ML_PEER_LIST_END: the same, and every
      * listed peer was queued; only then may wg_mgr drop unlisted records. */
     bool authoritative;
+    /* Which MapResponse's peer list this entry belongs to: set by coord on
+     * ML_PEER_LIST_BEGIN / END and on the list's own ADDs and sweep
+     * removals; 0 on everything else (PeersRemoved, patches, markers of
+     * responses without a list). wg_mgr's end-of-list timer is restarted
+     * only by the open list's own entries. */
+    uint32_t list_seq;
 } ml_peer_update_t;
 
 /* ============================================================================
