@@ -1369,13 +1369,15 @@ static void process_peer_updates(microlink_t *ml) {
         case ML_PEER_LIST_END:
             flush_deferred_adds(ml);
             s_list_open = false;
-            /* A full list that no longer names a parked peer: it has left. */
-            if (s_list_authoritative && s_parked) {
+            /* A full list that no longer names a parked peer: it has left.
+             * Only when coord says every listed peer arrived: a lost ADD
+             * would otherwise drop a live member. The NVS entry is kept;
+             * the cache's LRU ages it out. */
+            if (s_list_authoritative && update->authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) {
                     if (!s_parked[i].used || s_parked[i].seen) continue;
                     ESP_LOGI(TAG, "Parked peer %s not in netmap — dropped",
                              s_parked[i].hostname);
-                    ml_peer_nvs_remove(s_parked[i].public_key);
                     s_parked[i].used = false;
                 }
             }

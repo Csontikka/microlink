@@ -1795,6 +1795,7 @@ static bool queue_peer_list_marker(microlink_t *ml, int action, bool authoritati
 
 static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     bool list_open = false;
+    bool list_complete = false;     /* every listed peer reached wg_mgr */
     /* Try all field names used by Tailscale (copied from v1 lines 3176-3184):
      *   "Peers"        - Full peer list (initial Stream=false response)
      *   "PeersChanged" - Incremental updates (Stream=true long-poll)
@@ -1826,6 +1827,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
     ESP_LOGI(TAG, "MapResponse: %d peers", count);
 
     list_open = queue_peer_list_marker(ml, ML_PEER_LIST_BEGIN, authoritative);
+    int queued = 0;
 
     /* #32 sweep: any table entry whose nodekey is absent from an
      * authoritative list gets queued for removal. This is what makes ACL
@@ -2021,7 +2023,16 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         if (xQueueSend(ml->peer_update_queue, &update, pdMS_TO_TICKS(100)) != pdTRUE) {
             ESP_LOGW(TAG, "Peer update queue full, dropping %s", update->hostname);
             free(update);
+        } else {
+            queued++;
         }
+    }
+    /* A peer lost on the way (allocation, malformed key, full queue) is
+     * missing from what wg_mgr sees, so the list must not count as full. */
+    list_complete = (queued == count);
+    if (authoritative && !list_complete) {
+        ESP_LOGW(TAG, "Peer list: %d of %d peers queued — not treated as complete",
+                 queued, count);
     }
 
 check_removed:
@@ -2147,7 +2158,7 @@ check_removed:
         }
     }
 
-    if (list_open) queue_peer_list_marker(ml, ML_PEER_LIST_END, false);
+    if (list_open) queue_peer_list_marker(ml, ML_PEER_LIST_END, authoritative && list_complete);
 }
 
 /* Add Endpoints + EndpointTypes arrays to a MapRequest JSON object.

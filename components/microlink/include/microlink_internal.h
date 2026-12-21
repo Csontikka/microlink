@@ -308,8 +308,9 @@ typedef struct {
      * peer slot. has_node_id distinguishes "not parsed" from "parsed as 0". */
     bool has_node_id;
     uint64_t node_id;
-    /* ML_PEER_LIST_BEGIN only: the list is a full "Peers" list, so a peer
-     * missing from it has left the tailnet. */
+    /* ML_PEER_LIST_BEGIN: the list is a full "Peers" list, so a peer missing
+     * from it has left the tailnet. ML_PEER_LIST_END: the same, and every
+     * listed peer was queued; only then may wg_mgr drop unlisted records. */
     bool authoritative;
 } ml_peer_update_t;
 
