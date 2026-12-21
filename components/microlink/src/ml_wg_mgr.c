@@ -742,6 +742,8 @@ typedef struct {
     bool     seen;              /* listed in the current authoritative list */
     bool     online;
     bool     is_exit_node;
+    bool     refused;           /* add_peer() refused it (allowlist): not admitted
+                                 * again until a new entry rewrites the record */
 } ml_parked_peer_t;
 
 static ml_parked_peer_t *s_parked;
@@ -1344,8 +1346,10 @@ static bool s_list_authoritative;
 
 static bool admit_parked_online(microlink_t *ml);
 
+/* Returns add_peer()'s result: the slot, -1 refused (allowlist), -2 no slot. */
+
 /* listed: the update is an entry of the current peer list (see park_record). */
-static void process_peer_add(microlink_t *ml, const ml_peer_update_t *update, bool listed) {
+static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, bool listed) {
     s_peer_went_offline = false;
     int r = add_peer(ml, update);
     if (r == -2) park_update(update, listed);
@@ -1358,6 +1362,7 @@ static void process_peer_add(microlink_t *ml, const ml_peer_update_t *update, bo
         s_peer_went_offline = false;
         admit_parked_online(ml);
     }
+    return r;
 }
 
 /* New peers held back to the end of their list (2026-12-21). Within one
@@ -1431,31 +1436,44 @@ static bool slot_obtainable(const microlink_t *ml, uint32_t vpn_ip) {
 
 static bool admit_parked_online(microlink_t *ml) {
     if (!s_parked || s_list_open) return false;
-    int best = -1;
-    for (int i = 0; i < ML_PARKED_MAX; i++) {
-        const ml_parked_peer_t *e = &s_parked[i];
-        if (!e->used || !e->online) continue;
-        if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
-    }
-    if (best < 0) return false;
+    /* Newest first; a candidate the allowlist refuses is marked and the
+     * next one is tried, so it does not block the others. */
+    for (int tries = 0; tries < ML_PARKED_MAX; tries++) {
+        int best = -1;
+        for (int i = 0; i < ML_PARKED_MAX; i++) {
+            const ml_parked_peer_t *e = &s_parked[i];
+            if (!e->used || !e->online || e->refused) continue;
+            if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
+        }
+        if (best < 0) return false;
 
-    /* Only when add_peer() can place it: a free slot, or a peer the eviction
-     * rules would give up. Otherwise the attempt only failed, parked the same
-     * peer again and logged "Peer table full" once more. */
-    bool table_full = peer_table_full(ml);
-    if (table_full && !slot_obtainable(ml, s_parked[best].vpn_ip)) return false;
+        /* Only when add_peer() can place it: a free slot, or a peer the
+         * eviction rules would give up. Otherwise the attempt only failed,
+         * parked the same peer again and logged "Peer table full" again. */
+        bool table_full = peer_table_full(ml);
+        if (table_full && !slot_obtainable(ml, s_parked[best].vpn_ip)) return false;
 
-    ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
-    if (!u) return false;
-    parked_to_update(&s_parked[best], u);
-    process_peer_add(ml, u, false);
-    bool added = find_peer_by_key(ml, u->public_key) >= 0;
-    if (added) {
-        ESP_LOGI(TAG, "Parked online peer %s takes %s", u->hostname,
-                 table_full ? "a slot (eviction)" : "the free slot");
+        ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
+        if (!u) return false;
+        parked_to_update(&s_parked[best], u);
+        int r = process_peer_add(ml, u, false);
+        if (r >= 0) {
+            ESP_LOGI(TAG, "Parked online peer %s takes %s", u->hostname,
+                     table_full ? "a slot (eviction)" : "the free slot");
+            free(u);
+            return true;
+        }
+        if (r == -1) {
+            int k = parked_find(u);
+            if (k >= 0) s_parked[k].refused = true;
+            ESP_LOGD(TAG, "Parked peer %s refused by the allowlist — skipped", u->hostname);
+            free(u);
+            continue;
+        }
+        free(u);
+        return false;
     }
-    free(u);
-    return added;
+    return false;
 }
 
 /* After a list closes (END, timeout, or a lost END): parked online peers
