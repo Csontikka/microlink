@@ -1369,6 +1369,24 @@ static bool defer_peer_add(microlink_t *ml, ml_peer_update_t *update) {
  * with eviction if the table is full. Without this it waited for an
  * Online=true patch or the next full netmap. Not while a list is open: its
  * END takes care of it. Returns true if the peer got a slot. */
+/* Would add_peer() find room for an online peer with this address in a full
+ * table? The same candidates as evict_offline_peer() (offline, or cached
+ * and unconfirmed; never the priority peer or the exit node), plus any
+ * other peer when the incoming one is the priority peer. */
+static bool slot_obtainable(const microlink_t *ml, uint32_t vpn_ip) {
+    bool incoming_priority = ml->config.priority_peer_ip != 0 &&
+                             vpn_ip == ml->config.priority_peer_ip;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        const ml_peer_t *q = &ml->peers[i];
+        if (!q->active) continue;
+        if (ml->config.priority_peer_ip != 0 && q->vpn_ip == ml->config.priority_peer_ip) continue;
+        if (incoming_priority) return true;
+        if (ml->config.exit_node_ip != 0 && q->vpn_ip == ml->config.exit_node_ip) continue;
+        if (!q->online || !q->netmap_confirmed) return true;
+    }
+    return false;
+}
+
 static bool admit_parked_online(microlink_t *ml) {
     if (!s_parked || s_list_open) return false;
     int best = -1;
@@ -1378,12 +1396,22 @@ static bool admit_parked_online(microlink_t *ml) {
         if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
     }
     if (best < 0) return false;
+
+    /* Only when add_peer() can place it: a free slot, or a peer the eviction
+     * rules would give up. Otherwise the attempt only failed, parked the same
+     * peer again and logged "Peer table full" once more. */
+    bool table_full = peer_table_full(ml);
+    if (table_full && !slot_obtainable(ml, s_parked[best].vpn_ip)) return false;
+
     ml_peer_update_t *u = ml_psram_calloc(1, sizeof(*u));
     if (!u) return false;
     parked_to_update(&s_parked[best], u);
-    ESP_LOGI(TAG, "Parked online peer %s takes the free slot", u->hostname);
     process_peer_add(ml, u);
     bool added = find_peer_by_key(ml, u->public_key) >= 0;
+    if (added) {
+        ESP_LOGI(TAG, "Parked online peer %s takes %s", u->hostname,
+                 table_full ? "a slot (eviction)" : "the free slot");
+    }
     free(u);
     return added;
 }
