@@ -742,8 +742,6 @@ typedef struct {
     bool     seen;              /* listed in the current authoritative list */
     bool     online;
     bool     is_exit_node;
-    bool     refused;           /* add_peer() refused it (allowlist): not admitted
-                                 * again until a new entry rewrites the record */
 } ml_parked_peer_t;
 
 static ml_parked_peer_t *s_parked;
@@ -1377,7 +1375,10 @@ static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, boo
     s_peer_went_offline = false;
     int r = add_peer(ml, update);
     if (r == -2) park_update(update, listed);
-    else if (r >= 0) unpark_peer(update);
+    /* Got a slot, or the allowlist refuses it: either way not parked. A
+     * refused peer is no route of this router; a new entry that the
+     * allowlist accepts parks it again. */
+    else unpark_peer(update);
     /* A table peer went offline through a full entry: it is evictable now.
      * The peer admitted here is new to the table, so it cannot set the
      * flag again; an evicted peer is parked, which admits nothing. While a
@@ -1460,13 +1461,13 @@ static bool slot_obtainable(const microlink_t *ml, uint32_t vpn_ip) {
 
 static bool admit_parked_online(microlink_t *ml) {
     if (!s_parked || s_list_open) return false;
-    /* Newest first; a candidate the allowlist refuses is marked and the
-     * next one is tried, so it does not block the others. */
+    /* Newest first; a candidate the allowlist refuses leaves the parked
+     * list (process_peer_add) and the next one is tried. */
     for (int tries = 0; tries < ML_PARKED_MAX; tries++) {
         int best = -1;
         for (int i = 0; i < ML_PARKED_MAX; i++) {
             const ml_parked_peer_t *e = &s_parked[i];
-            if (!e->used || !e->online || e->refused) continue;
+            if (!e->used || !e->online) continue;
             if (best < 0 || (int32_t)(e->parked_ms - s_parked[best].parked_ms) > 0) best = i;
         }
         if (best < 0) return false;
@@ -1488,9 +1489,7 @@ static bool admit_parked_online(microlink_t *ml) {
             return true;
         }
         if (r == -1) {
-            int k = parked_find(u);
-            if (k >= 0) s_parked[k].refused = true;
-            ESP_LOGD(TAG, "Parked peer %s refused by the allowlist — skipped", u->hostname);
+            ESP_LOGD(TAG, "Parked peer %s refused by the allowlist — unparked", u->hostname);
             free(u);
             continue;
         }
