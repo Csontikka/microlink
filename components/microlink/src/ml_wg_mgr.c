@@ -748,6 +748,18 @@ typedef struct {
 
 static ml_parked_peer_t *s_parked;
 
+/* A warning that a large tailnet would repeat for many peers of every
+ * netmap: at most one per minute per kind, the rest at debug level. */
+#define ML_PEER_WARN_INTERVAL_MS 60000
+static bool peer_warn_due(uint32_t *last_ms) {
+    uint32_t now = (uint32_t)ml_get_time_ms();
+    if (*last_ms != 0 && now - *last_ms < ML_PEER_WARN_INTERVAL_MS) return false;
+    *last_ms = now ? now : 1;
+    return true;
+}
+static uint32_t s_warn_parked_full_ms;
+static uint32_t s_warn_table_full_ms;
+
 static bool parked_alloc(void) {
     if (s_parked) return true;
     if (ML_PARKED_MAX <= 0) return false;
@@ -890,8 +902,14 @@ static void park_record(const ml_parked_peer_t *rec, bool listed) {
             }
         }
         if (s_parked[slot].online) {
-            ESP_LOGW(TAG, "Parked peer list full (%d), online peer %s is dropped for %s",
-                     ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+            if (peer_warn_due(&s_warn_parked_full_ms)) {
+                ESP_LOGW(TAG, "Parked peer list full (%d), online peer %s is dropped for %s"
+                         " (repeats within a minute at debug level)",
+                         ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+            } else {
+                ESP_LOGD(TAG, "Parked peer list full (%d), online peer %s is dropped for %s",
+                         ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+            }
         } else {
             ESP_LOGD(TAG, "Parked peer list full (%d), offline peer %s is dropped for %s",
                      ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
@@ -1088,8 +1106,14 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 ESP_LOGI(TAG, "Peer table full (%d slots), cannot add %s",
                          ml->config.max_peers, update->hostname);
             } else {
-                ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s",
-                         ml->config.max_peers, update->hostname);
+                if (peer_warn_due(&s_warn_table_full_ms)) {
+                    ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s"
+                             " (repeats within a minute at debug level)",
+                             ml->config.max_peers, update->hostname);
+                } else {
+                    ESP_LOGD(TAG, "Peer table full (%d slots), cannot add %s",
+                             ml->config.max_peers, update->hostname);
+                }
             }
             return -2;   /* the caller parks it */
         }
