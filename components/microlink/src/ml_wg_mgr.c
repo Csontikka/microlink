@@ -1192,6 +1192,45 @@ static void process_peer_add(microlink_t *ml, const ml_peer_update_t *update) {
     else if (r >= 0) unpark_peer(update);
 }
 
+/* New peers held back to the end of their list (2026-12-21). Within one
+ * MapResponse a new online peer could come before a listed peer that goes
+ * offline in the same list, or before a PeersRemoved entry: the table was
+ * still full when the new peer was tried, and it was left out although a
+ * slot was about to become free. While a list is open, a new peer that finds
+ * the table full now waits here; the list's state changes and removals are
+ * applied first, and the held peers are added at ML_PEER_LIST_END, in list
+ * order. */
+#define ML_DEFERRED_ADD_MAX 32
+static ml_peer_update_t *s_deferred[ML_DEFERRED_ADD_MAX];
+static int s_deferred_count;
+static bool s_list_open;
+
+static bool peer_table_full(const microlink_t *ml) {
+    int active_n = 0;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (ml->peers[i].active) active_n++;
+    }
+    return active_n >= ml->config.max_peers;
+}
+
+static void flush_deferred_adds(microlink_t *ml) {
+    for (int i = 0; i < s_deferred_count; i++) {
+        process_peer_add(ml, s_deferred[i]);
+        free(s_deferred[i]);
+        s_deferred[i] = NULL;
+    }
+    s_deferred_count = 0;
+}
+
+/* true: the update is kept in s_deferred and freed by flush_deferred_adds(). */
+static bool defer_peer_add(microlink_t *ml, ml_peer_update_t *update) {
+    if (!s_list_open || s_deferred_count >= ML_DEFERRED_ADD_MAX) return false;
+    if (find_peer_by_key(ml, update->public_key) >= 0) return false;
+    if (!peer_table_full(ml)) return false;
+    s_deferred[s_deferred_count++] = update;
+    return true;
+}
+
 static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* PeersRemoved identifies the peer by NodeID (#42); the authoritative
      * sweep and the legacy nodekey form identify it by public key. */
@@ -1239,18 +1278,23 @@ static void process_peer_updates(microlink_t *ml) {
         if (!update) continue;
         switch (update->action) {
         case ML_PEER_ADD:
+            if (defer_peer_add(ml, update)) continue;   /* not freed here */
             process_peer_add(ml, update);
             break;
         case ML_PEER_REMOVE:
             remove_peer(ml, update);
             break;
         case ML_PEER_LIST_BEGIN:
+            flush_deferred_adds(ml);    /* the previous list's END was lost */
+            s_list_open = true;
             s_list_authoritative = update->authoritative;
             if (s_list_authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) s_parked[i].seen = false;
             }
             break;
         case ML_PEER_LIST_END:
+            flush_deferred_adds(ml);
+            s_list_open = false;
             /* A full list that no longer names a parked peer: it has left. */
             if (s_list_authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) {
@@ -2630,6 +2674,9 @@ void ml_wg_mgr_task(void *arg) {
     memset(pending_probes, 0, sizeof(pending_probes));
     if (s_parked) memset(s_parked, 0, ML_PARKED_MAX * sizeof(ml_parked_peer_t));
     s_list_authoritative = false;
+    for (int i = 0; i < s_deferred_count; i++) free(s_deferred[i]);
+    s_deferred_count = 0;
+    s_list_open = false;
 
     /* Load cached peers from NVS for fast boot */
     int cached = ml_peer_nvs_load_all(ml->peers, ml->config.max_peers);
