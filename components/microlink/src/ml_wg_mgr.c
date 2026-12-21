@@ -1278,6 +1278,8 @@ static void process_peer_add(microlink_t *ml, const ml_peer_update_t *update) {
 static ml_peer_update_t *s_deferred[ML_DEFERRED_ADD_MAX > 0 ? ML_DEFERRED_ADD_MAX : 1];
 static int s_deferred_count;
 static bool s_list_open;
+static uint64_t s_list_open_ms;
+#define ML_LIST_END_TIMEOUT_MS 5000
 
 static bool peer_table_full(const microlink_t *ml) {
     int active_n = 0;
@@ -1361,19 +1363,21 @@ static void process_peer_updates(microlink_t *ml) {
         case ML_PEER_LIST_BEGIN:
             flush_deferred_adds(ml);    /* the previous list's END was lost */
             s_list_open = true;
+            s_list_open_ms = ml_get_time_ms();
             s_list_authoritative = update->authoritative;
             if (s_list_authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) s_parked[i].seen = false;
             }
             break;
-        case ML_PEER_LIST_END:
+        case ML_PEER_LIST_END: {
+            bool was_open = s_list_open;    /* not closed by the timeout */
             flush_deferred_adds(ml);
             s_list_open = false;
             /* A full list that no longer names a parked peer: it has left.
              * Only when coord says every listed peer arrived: a lost ADD
              * would otherwise drop a live member. The NVS entry is kept;
              * the cache's LRU ages it out. */
-            if (s_list_authoritative && update->authoritative && s_parked) {
+            if (was_open && s_list_authoritative && update->authoritative && s_parked) {
                 for (int i = 0; i < ML_PARKED_MAX; i++) {
                     if (!s_parked[i].used || s_parked[i].seen) continue;
                     ESP_LOGI(TAG, "Parked peer %s not in netmap — dropped",
@@ -1383,6 +1387,7 @@ static void process_peer_updates(microlink_t *ml) {
             }
             s_list_authoritative = false;
             break;
+        }
         case ML_PEER_UPDATE_ENDPOINT:
             /* Delta from PeersChangedPatch. Look up by NodeID first (the
              * canonical key in PeerChange), fall back to nodekey when the
@@ -1448,6 +1453,17 @@ static void process_peer_updates(microlink_t *ml) {
             break;
         }
         free(update);
+    }
+
+    /* A list whose END never came (its allocation or queue send failed):
+     * the held peers are added after ML_LIST_END_TIMEOUT_MS instead of at
+     * the next list. The list does not count as complete. */
+    if (s_list_open && ml_get_time_ms() - s_list_open_ms > ML_LIST_END_TIMEOUT_MS) {
+        ESP_LOGW(TAG, "Peer list end not received in %d ms — closing the list",
+                 ML_LIST_END_TIMEOUT_MS);
+        flush_deferred_adds(ml);
+        s_list_open = false;
+        s_list_authoritative = false;
     }
 }
 
