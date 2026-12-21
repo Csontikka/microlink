@@ -858,12 +858,24 @@ static void park_record(const ml_parked_peer_t *rec) {
         }
     }
     if (slot < 0) {
+        /* Full: an offline peer goes first, the oldest one; an online peer
+         * only when every parked peer is online. */
         slot = 0;
         for (int i = 1; i < ML_PARKED_MAX; i++) {
-            if ((int32_t)(s_parked[i].parked_ms - s_parked[slot].parked_ms) < 0) slot = i;
+            const ml_parked_peer_t *a = &s_parked[i], *b = &s_parked[slot];
+            if (a->online != b->online) {
+                if (!a->online) slot = i;
+            } else if ((int32_t)(a->parked_ms - b->parked_ms) < 0) {
+                slot = i;
+            }
         }
-        ESP_LOGW(TAG, "Parked peer list full (%d), %s is dropped for %s",
-                 ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+        if (s_parked[slot].online) {
+            ESP_LOGW(TAG, "Parked peer list full (%d), online peer %s is dropped for %s",
+                     ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+        } else {
+            ESP_LOGD(TAG, "Parked peer list full (%d), offline peer %s is dropped for %s",
+                     ML_PARKED_MAX, s_parked[slot].hostname, rec->hostname);
+        }
     }
     ml_parked_peer_t *e = &s_parked[slot];
     uint64_t node_id = (!fresh && e->node_id != 0) ? e->node_id : 0;
@@ -1010,8 +1022,15 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
         }
 
         if (idx < 0) {
-            ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s",
-                     ml->config.max_peers, update->hostname);
+            /* Not lost: the caller parks it (with parking turned off,
+             * it waits for the next full netmap). */
+            if (ML_PARKED_MAX > 0) {
+                ESP_LOGI(TAG, "Peer table full (%d slots), cannot add %s",
+                         ml->config.max_peers, update->hostname);
+            } else {
+                ESP_LOGW(TAG, "Peer table full (%d slots), cannot add %s",
+                         ml->config.max_peers, update->hostname);
+            }
             return -2;   /* the caller parks it */
         }
         if (idx >= ml->peer_count) {
