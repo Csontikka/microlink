@@ -2183,9 +2183,25 @@ check_removed:
      * ML_PEER_LIST_END carries it, so wg_mgr counts the netmap once the
      * entries ahead of the marker are in the table. An empty tailnet sends
      * "Node" without "Peers" and counts through ML_PEER_NETMAP_EMPTY. */
-    bool applied = authoritative && list_complete && intact;
-    bool empty_netmap = !peers && intact && cJSON_GetObjectItem(root, "Node") &&
-                        !removed && !patches;
+    /* Not while the node key is expired: the control plane then answers
+     * with the node and no peers (or an empty list), which is not the
+     * tailnet. The reference client stops pushing peers and routes to the
+     * engine in that state (ipnlocal: NeedsLogin, blockEngineUpdatesLocked);
+     * here the netmap is simply not counted, so the router keeps what it
+     * has. Node.Expired of this response counts as well as the flag kept
+     * from the first one. */
+    bool self_expired = ml->key_expired;
+    {
+        cJSON *self = cJSON_GetObjectItem(root, "Node");
+        cJSON *ex = self ? cJSON_GetObjectItem(self, "Expired") : NULL;
+        if (ex && cJSON_IsTrue(ex)) self_expired = true;
+    }
+    bool applied = authoritative && list_complete && intact && !self_expired;
+    if (authoritative && self_expired) {
+        ESP_LOGW(TAG, "Peer list with an expired node key — not counted as applied");
+    }
+    bool empty_netmap = !peers && intact && !self_expired &&
+                        cJSON_GetObjectItem(root, "Node") && !removed && !patches;
     if (list_open) {
         if (!queue_peer_list_marker(ml, ML_PEER_LIST_END, applied, list_seq) && applied) {
             ml->netmap_count_pending = true;
