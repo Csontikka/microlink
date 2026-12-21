@@ -197,6 +197,17 @@ typedef struct {
 #define MAX_PENDING_PROBES 32
 static disco_probe_t pending_probes[MAX_PENDING_PROBES];
 
+/* A slot that changes hands: a PONG for a probe sent to the old peer must
+ * not be credited to the new one (it would set that peer's direct path to
+ * the old peer's address). */
+static void drop_probes_for_slot(int peer_idx) {
+    for (int i = 0; i < MAX_PENDING_PROBES; i++) {
+        if (pending_probes[i].active && pending_probes[i].peer_index == peer_idx) {
+            pending_probes[i].active = false;
+        }
+    }
+}
+
 /* ============================================================================
  * Base64 Key Encoding (wireguard-lwip API requires base64 keys)
  * ========================================================================== */
@@ -1010,6 +1021,7 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                     wireguardif_remove_peer((struct netif *)ml->wg_netif,
                                             ml->peers[evict_idx].wg_peer_index);
                 }
+                park_peer_slot(&ml->peers[evict_idx]);
                 ml->peers[evict_idx].active = false;
                 idx = evict_idx;
             }
@@ -1043,7 +1055,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
      * below: a reused slot (freed, or evicted a moment ago) kept the old
      * peer's last_init_handshake_ms and last_derp_attempt_ms, which held
      * back the new peer's first handshake by up to 30 s. */
-    if (new_slot) memset(p, 0, sizeof(*p));
+    if (new_slot) {
+        memset(p, 0, sizeof(*p));
+        drop_probes_for_slot(idx);
+    }
     p->vpn_ip = update->vpn_ip;
     memcpy(p->public_key, update->public_key, 32);
     memcpy(p->disco_key, update->disco_key, 32);
@@ -1360,6 +1375,7 @@ static void remove_peer(microlink_t *ml, const ml_peer_update_t *update) {
     ml_peer_nvs_remove(ml->peers[idx].public_key);
 
     ml->peers[idx].active = false;
+    drop_probes_for_slot(idx);
 
     /* Compact peer_count */
     while (ml->peer_count > 0 && !ml->peers[ml->peer_count - 1].active) {
