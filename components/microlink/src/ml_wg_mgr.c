@@ -1030,6 +1030,66 @@ static bool s_peer_went_offline;
 static int  s_list_parked_n;    /* list entries newly parked for want of a slot */
 static bool s_list_open;        /* defined with the held-back adds below */
 
+static bool peer_is_exit_node(const microlink_t *ml, const ml_peer_t *p) {
+    return ml->config.exit_node_ip != 0 && p->vpn_ip == ml->config.exit_node_ip &&
+           p->is_exit_node;
+}
+
+struct allowed_ips_call {
+    struct netif *netif;
+    u8_t idx;
+    int count, stored;
+    struct wireguardif_range list[2 + MICROLINK_MAX_PEER_ROUTES];
+};
+
+static void set_allowed_ips_cb(void *arg) {
+    struct allowed_ips_call *c = (struct allowed_ips_call *)arg;
+    c->stored = wireguardif_set_allowed_ips(c->netif, c->idx, c->list, c->count);
+}
+
+static void range_set(struct wireguardif_range *r, uint32_t net_hbo, uint8_t plen) {
+    uint32_t mask_hbo = plen ? 0xFFFFFFFFUL << (32 - plen) : 0;
+    ip_addr_set_zero_ip4(&r->ip);
+    ip_addr_set_zero_ip4(&r->mask);
+    ip4_addr_set_u32(ip_2_ip4(&r->ip), lwip_htonl(net_hbo & mask_hbo));
+    ip4_addr_set_u32(ip_2_ip4(&r->mask), lwip_htonl(mask_hbo));
+}
+
+/* Give WireGuard the peer's allowed ranges as the netmap has them now. The
+ * route hook only picks the WG netif; wireguard-lwip then finds the peer by
+ * these ranges, and accepts a decrypted packet only from one of them. The
+ * whole list is replaced: ranges used to be added only, so a route the peer
+ * no longer advertised stayed until the next start. */
+static void sync_allowed_ips(microlink_t *ml, const ml_peer_t *p) {
+    struct allowed_ips_call *c = ml_psram_calloc(1, sizeof(*c));
+    if (!c) {
+        ESP_LOGW(TAG, "No memory for the allowed ranges of %s", p->hostname);
+        return;
+    }
+    c->netif = (struct netif *)ml->wg_netif;
+    c->idx = (u8_t)p->wg_peer_index;
+    range_set(&c->list[c->count++], p->vpn_ip, 32);
+    if (peer_is_exit_node(ml, p)) range_set(&c->list[c->count++], 0, 0);
+    for (int r = 0; r < p->subnet_route_count; r++) {
+        uint8_t plen = p->subnet_routes[r].prefix_len;
+        if (plen == 0 || plen > 32) continue;
+        range_set(&c->list[c->count++], p->subnet_routes[r].network, plen);
+    }
+    wg_tcpip_sync(set_allowed_ips_cb, c);
+    if (c->count > 1) {
+        ESP_LOGI(TAG, "%s: %d allowed ranges%s", p->hostname, c->stored,
+                 peer_is_exit_node(ml, p) ? " (exit node)" : "");
+    }
+    for (int i = c->stored < 0 ? c->count : c->stored; i < c->count; i++) {
+        uint32_t net = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&c->list[i].ip)));
+        char ip_str[16];
+        microlink_ip_to_str(net, ip_str);
+        ESP_LOGW(TAG, "%s: route %s does not fit (ML_PEER_ALLOWED_IPS=%d), not reachable",
+                 p->hostname, ip_str, WIREGUARD_MAX_SRC_IPS);
+    }
+    free(c);
+}
+
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
@@ -1259,22 +1319,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
              * The WG session is established on-demand, matching Tailscale's model. */
             ESP_LOGI(TAG, "WG peer ready (passive), waiting for peer-initiated handshake");
 
-            /* Phase 1.5e — if this peer is the configured exit node, attach
-             * 0.0.0.0/0 to its allowed_source_ips so wireguard-lwip will
-             * deliver/accept internet-bound traffic via this tunnel. */
-            if (ml->config.exit_node_ip != 0 &&
-                p->vpn_ip == ml->config.exit_node_ip &&
-                p->is_exit_node) {
-                ip_addr_t any_ip, any_mask;
-                ip_addr_set_zero_ip4(&any_ip);
-                ip_addr_set_zero_ip4(&any_mask);
-                IP_SET_TYPE_VAL(any_ip, IPADDR_TYPE_V4);
-                IP_SET_TYPE_VAL(any_mask, IPADDR_TYPE_V4);
-                err_t r = wireguardif_add_allowed_ip(netif, wg_peer_idx,
-                                                      &any_ip, &any_mask);
-                ESP_LOGI(TAG, "Exit-node attach 0.0.0.0/0 for %s -> %d",
-                         p->hostname, (int)r);
+            /* The peer's address, 0.0.0.0/0 for the exit node, its routes. */
+            sync_allowed_ips(ml, p);
 
+            if (peer_is_exit_node(ml, p)) {
                 /* Don't wait for the 30s DERP-only fallback timer or for the
                  * peer to send us an INITIATION first. The exit node is the
                  * one peer we positively need a session with on boot, and
@@ -1286,35 +1334,6 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 ESP_LOGW(TAG, "Exit-node DERP handshake init -> %s", p->hostname);
             }
 
-            /* Accept-routes companion: attach any subnet routes the peer
-             * advertises to its WG allowed_ips so the WG layer accepts
-             * incoming packets with source in those CIDRs and (more
-             * importantly) emits outgoing packets to those CIDRs over this
-             * peer's tunnel. The project-side route hook only chooses the
-             * WG netif as the egress — wireguard-lwip then picks the
-             * matching peer using allowed_ips. Without this, the hook
-             * would route to WG and WG would drop the packet because no
-             * peer claims that prefix. */
-            for (int r = 0; r < p->subnet_route_count; r++) {
-                uint8_t plen = p->subnet_routes[r].prefix_len;
-                if (plen == 0 || plen > 32) continue;
-                uint32_t mask_hbo = (plen == 32) ? 0xFFFFFFFFUL
-                                                 : (0xFFFFFFFFUL << (32 - plen));
-                ip_addr_t net_ip, net_mask;
-                IP_SET_TYPE_VAL(net_ip, IPADDR_TYPE_V4);
-                IP_SET_TYPE_VAL(net_mask, IPADDR_TYPE_V4);
-                ip4_addr_set_u32(ip_2_ip4(&net_ip),
-                                 lwip_htonl(p->subnet_routes[r].network));
-                ip4_addr_set_u32(ip_2_ip4(&net_mask), lwip_htonl(mask_hbo));
-                err_t er = wireguardif_add_allowed_ip(netif, wg_peer_idx,
-                                                      &net_ip, &net_mask);
-                ESP_LOGI(TAG, "Subnet-route attach %lu.%lu.%lu.%lu/%u -> %s = %d",
-                         (unsigned long)((p->subnet_routes[r].network >> 24) & 0xFF),
-                         (unsigned long)((p->subnet_routes[r].network >> 16) & 0xFF),
-                         (unsigned long)((p->subnet_routes[r].network >> 8)  & 0xFF),
-                         (unsigned long)( p->subnet_routes[r].network        & 0xFF),
-                         plen, p->hostname, (int)er);
-            }
         } else {
             ESP_LOGW(TAG, "wireguardif_add_peer failed: %d", wg_err);
             p->wg_peer_index = -1;

@@ -1343,6 +1343,27 @@ err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
 	return result;
 }
 
+int wireguardif_set_allowed_ips(struct netif *netif, u8_t peer_index,
+                                const struct wireguardif_range *list, int count) {
+	struct wireguard_peer *peer;
+	if (!list || wireguardif_lookup_peer(netif, peer_index, &peer) != ERR_OK) return -1;
+	int n = 0;
+	for (int i = 0; i < count && n < WIREGUARD_MAX_SRC_IPS; i++, n++) {
+		struct wireguard_allowed_ip *a = &peer->allowed_source_ips[n];
+		// An unchanged entry is left alone: a packet being received on another
+		// task may be reading it.
+		if (a->valid && ip_addr_cmp(&a->ip, &list[i].ip) && ip_addr_cmp(&a->mask, &list[i].mask)) continue;
+		a->valid = false;
+		__sync_synchronize();
+		a->ip = list[i].ip;
+		a->mask = list[i].mask;
+		__sync_synchronize();
+		a->valid = true;
+	}
+	for (int x = n; x < WIREGUARD_MAX_SRC_IPS; x++) peer->allowed_source_ips[x].valid = false;
+	return n;
+}
+
 err_t wireguardif_set_upstream_netif(struct netif *wg_netif,
                                       const struct netif *upstream) {
 	if (!wg_netif || !wg_netif->state) return ERR_ARG;
