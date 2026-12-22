@@ -1039,12 +1039,13 @@ struct allowed_ips_call {
     struct netif *netif;
     u8_t idx;
     int count, stored;
+    bool changed;
     struct wireguardif_range list[2 + MICROLINK_MAX_PEER_ROUTES];
 };
 
 static void set_allowed_ips_cb(void *arg) {
     struct allowed_ips_call *c = (struct allowed_ips_call *)arg;
-    c->stored = wireguardif_set_allowed_ips(c->netif, c->idx, c->list, c->count);
+    c->stored = wireguardif_set_allowed_ips(c->netif, c->idx, c->list, c->count, &c->changed);
 }
 
 static void range_set(struct wireguardif_range *r, uint32_t net_hbo, uint8_t plen) {
@@ -1076,7 +1077,8 @@ static void sync_allowed_ips(microlink_t *ml, const ml_peer_t *p) {
         range_set(&c->list[c->count++], p->subnet_routes[r].network, plen);
     }
     wg_tcpip_sync(set_allowed_ips_cb, c);
-    if (c->count > 1) {
+    /* Runs for every peer of every full netmap: log a list once. */
+    if (c->count > 1 && c->changed) {
         ESP_LOGI(TAG, "%s: %d allowed ranges%s", p->hostname, c->stored,
                  peer_is_exit_node(ml, p) ? " (exit node)" : "");
     }
@@ -1084,7 +1086,7 @@ static void sync_allowed_ips(microlink_t *ml, const ml_peer_t *p) {
         uint32_t net = lwip_ntohl(ip4_addr_get_u32(ip_2_ip4(&c->list[i].ip)));
         char ip_str[16];
         microlink_ip_to_str(net, ip_str);
-        ESP_LOGW(TAG, "%s: route %s does not fit (ML_PEER_ALLOWED_IPS=%d), not reachable",
+        ESP_LOG_LEVEL(c->changed ? ESP_LOG_WARN : ESP_LOG_DEBUG, TAG, "%s: route %s does not fit (ML_PEER_ALLOWED_IPS=%d), not reachable",
                  p->hostname, ip_str, WIREGUARD_MAX_SRC_IPS);
     }
     free(c);
