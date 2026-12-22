@@ -20,7 +20,8 @@ noise_peer: $(SRCS) noise_state.gen.h stubs/microlink_internal.h
 	$(CC) $(CFLAGS) -o $@ $(SRCS)
 
 test: noise_peer
-	python3 test_noise.py ./noise_peer
+	@# setarch -R: on some kernels ASan loops on "DEADLYSIGNAL" at start when address randomisation is on
+	setarch $$(uname -m) -R python3 test_noise.py ./noise_peer
 
 clean:
 	rm -f noise_peer noise_state.gen.h
