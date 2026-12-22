@@ -1027,7 +1027,7 @@ static int evict_offline_peer(microlink_t *ml, const ml_peer_update_t *update) {
  * Tailscale SaaS sends it). process_peer_add() then offers the slot to a
  * parked online peer. */
 static bool s_peer_went_offline;
-static int  s_list_parked_n;    /* list entries parked for want of a slot */
+static int  s_list_parked_n;    /* list entries newly parked for want of a slot */
 static bool s_list_open;        /* defined with the held-back adds below */
 
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
@@ -1378,8 +1378,10 @@ static int process_peer_add(microlink_t *ml, const ml_peer_update_t *update, boo
     s_peer_went_offline = false;
     int r = add_peer(ml, update);
     if (r == -2) {
+        /* Every full netmap names the parked peers again: only a peer that
+         * was not parked before counts for the summary line. */
+        if (listed && parked_find(update) < 0) s_list_parked_n++;
         park_update(update, listed);
-        if (listed) s_list_parked_n++;
     }
     /* Got a slot, or the allowlist refuses it: either way not parked. A
      * refused peer is no route of this router; a new entry that the
@@ -1517,7 +1519,7 @@ static bool admit_parked_online(microlink_t *ml) {
  * be had; an evicted peer is parked offline, so it is not picked again. */
 static void admit_all_parked(microlink_t *ml) {
     if (s_list_parked_n > 0) {
-        ESP_LOGI(TAG, "Peer list: %d peer(s) parked, table full (%d slots)",
+        ESP_LOGI(TAG, "Peer list: %d peer(s) newly parked, table full (%d slots)",
                  s_list_parked_n, ml->config.max_peers);
         s_list_parked_n = 0;
     }
@@ -1734,8 +1736,9 @@ static void process_peer_updates(microlink_t *ml) {
                                 ESP_LOGI(TAG, "Parked peer %s is online again — added",
                                          u->hostname);
                             } else {
-                                ESP_LOGD(TAG, "Parked peer %s is online again — %s, stays parked",
-                                         u->hostname, res == -1 ? "refused" : "no slot");
+                                ESP_LOGD(TAG, "Parked peer %s is online again — %s", u->hostname,
+                                         res == -1 ? "refused by the allowlist, unparked"
+                                                   : "no slot, stays parked");
                             }
                             free(u);
                         }
@@ -1756,10 +1759,16 @@ static void process_peer_updates(microlink_t *ml) {
     /* A hard cap from BEGIN as well, should the list's own entries keep
      * trickling in. */
     uint64_t now_ms = ml_get_time_ms();
-    if (s_list_open && (now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS ||
-                        now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS)) {
-        ESP_LOGW(TAG, "Peer list end not received (%d ms quiet / %d ms open) — closing the list",
-                 ML_LIST_END_TIMEOUT_MS, ML_LIST_MAX_OPEN_MS);
+    bool list_quiet = s_list_open && now_ms - s_list_open_ms > ML_LIST_END_TIMEOUT_MS;
+    bool list_capped = s_list_open && now_ms - s_list_begin_ms > ML_LIST_MAX_OPEN_MS;
+    if (list_quiet || list_capped) {
+        if (list_quiet) {
+            ESP_LOGW(TAG, "Peer list end not received (no entry for %d ms) — closing the list",
+                     ML_LIST_END_TIMEOUT_MS);
+        } else {
+            ESP_LOGW(TAG, "Peer list still open after %d ms, entries keep coming — closing the list",
+                     ML_LIST_MAX_OPEN_MS);
+        }
         s_closed_list_seq = s_list_seq;
         s_closed_list_auth = s_list_authoritative;
         s_list_open = false;
@@ -3066,6 +3075,9 @@ void ml_wg_mgr_task(void *arg) {
     for (int i = 0; i < s_deferred_count; i++) free(s_deferred[i]);
     s_deferred_count = 0;
     s_list_open = false;
+    s_list_parked_n = 0;
+    s_closed_list_seq = 0;
+    s_closed_list_auth = false;
 
     /* Load cached peers from NVS for fast boot */
     int cached = ml_peer_nvs_load_all(ml->peers, ml->config.max_peers);
