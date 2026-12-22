@@ -39,6 +39,13 @@ static const char *TAG = "ml_derp";
 /* Timeout for DERP connection handshake operations */
 #define DERP_CONNECT_TIMEOUT_MS  10000
 
+/* The reader and the writer task use one TLS context at the same time. In
+ * mbedTLS 4 every record goes through a PSA key slot, and the slot table is
+ * only locked when threading support is on (the IDF 6 default). */
+#if MBEDTLS_VERSION_NUMBER >= 0x04000000 && !defined(MBEDTLS_THREADING_C)
+#error "microlink on mbedTLS 4 needs CONFIG_MBEDTLS_THREADING_C=y"
+#endif
+
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
 /* mbedTLS 3 (IDF 5) needs a random callback for TLS. mbedTLS 4 (IDF 6) removed
  * mbedtls_ssl_conf_rng() and takes the random bytes from PSA by itself. */
