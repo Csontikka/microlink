@@ -112,6 +112,10 @@ static void load_table(void) {
     s_table->lru_clock = s_table->count;
 }
 
+/* The table in RAM is ahead of the flash: the last write failed. The next save
+ * writes even when its own peer did not change. */
+static bool s_flush_failed;
+
 static esp_err_t flush_table(void) {
     if (!s_table) return ESP_ERR_INVALID_STATE;
 
@@ -124,9 +128,8 @@ static esp_err_t flush_table(void) {
     size_t header_size = sizeof(uint32_t) + sizeof(uint16_t) * 4;
     size_t blob_size = header_size + s_table->count * sizeof(peer_nvs_entry_t);
     esp_err_t err = nvs_set_blob(s_nvs, PEER_NVS_BLOB_KEY, s_table, blob_size);
-    if (err == ESP_OK) {
-        nvs_commit(s_nvs);
-    }
+    if (err == ESP_OK) err = nvs_commit(s_nvs);
+    s_flush_failed = (err != ESP_OK);
     return err;
 }
 
@@ -240,7 +243,7 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
         peer_nvs_entry_t prev = s_table->entries[slot];
         prev.lru_counter = entry.lru_counter;
         s_table->entries[slot] = entry;
-        if (memcmp(&prev, &entry, sizeof(entry)) == 0) return ESP_OK;
+        if (!s_flush_failed && memcmp(&prev, &entry, sizeof(entry)) == 0) return ESP_OK;
     } else if (s_table->count < ML_NVS_MAX_PEERS) {
         /* Append new entry */
         slot = s_table->count;
