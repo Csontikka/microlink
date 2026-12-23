@@ -1710,14 +1710,13 @@ err_t wireguardif_init(struct netif *netif) {
 					device->netif = netif;
 					device->udp_pcb = NULL;  // No internal socket
 					uint32_t t1 = wireguard_sys_now();
-					if (wireguard_device_init(device, private_key)) {
+					if (wireguard_device_init(device, private_key) && wg_dev_set(netif, device)) { // a full device table fails the init too
 						uint32_t t2 = wireguard_sys_now();
 						WG_DEBUG("Device init took %ldms\r\n", (t2-t1));
 
 #if LWIP_CHECKSUM_CTRL_PER_NETIF
 						NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_ENABLE_ALL);
 #endif
-						wg_dev_set(netif, device);
 						netif->name[0] = 'w';
 						netif->name[1] = 'g';
 						netif->output = wireguardif_output;
@@ -1758,14 +1757,13 @@ err_t wireguardif_init(struct netif *netif) {
 							device->udp_pcb = udp;
 							// Per-wireguard netif/device setup
 							uint32_t t1 = wireguard_sys_now();
-							if (wireguard_device_init(device, private_key)) {
+							if (wireguard_device_init(device, private_key) && wg_dev_set(netif, device)) { // a full device table fails the init too
 								uint32_t t2 = wireguard_sys_now();
 								WG_DEBUG("Device init took %ldms\r\n", (t2-t1));
 
 #if LWIP_CHECKSUM_CTRL_PER_NETIF
 								NETIF_SET_CHECKSUM_CTRL(netif, NETIF_CHECKSUM_ENABLE_ALL);
 #endif
-								wg_dev_set(netif, device);
 								netif->name[0] = 'w';
 								netif->name[1] = 'g';
 								netif->output = wireguardif_output;

@@ -59,7 +59,14 @@ extern "C" {
 #define ML_TASK_DERP_TX_PRIO    5
 #define ML_TASK_DERP_TX_CORE    0
 
+/* IDF 6 (mbedTLS 4) uses about 1 KB more of this stack: against Headscale 960 bytes
+ * were left of 12K, 1990 under IDF 5.5 (measured in esphome-tailscale). */
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION_MAJOR >= 6
+#define ML_TASK_COORD_STACK     (14 * 1024)
+#else
 #define ML_TASK_COORD_STACK     (12 * 1024)
+#endif
 #define ML_TASK_COORD_PRIO      5
 #define ML_TASK_COORD_CORE      1
 
