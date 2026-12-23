@@ -1076,9 +1076,10 @@ static void sync_allowed_ips(microlink_t *ml, const ml_peer_t *p) {
         if (plen == 0 || plen > 32) continue;
         range_set(&c->list[c->count++], p->subnet_routes[r].network, plen);
     }
+    c->stored = -1;                     /* stays so if the call below could not run */
     wg_tcpip_sync(set_allowed_ips_cb, c);
     /* Runs for every peer of every full netmap: log a list once. */
-    if (c->count > 1 && c->changed) {
+    if (c->changed && c->stored >= 0) {    /* also when a peer goes back to its own address only */
         ESP_LOGI(TAG, "%s: %d allowed ranges%s", p->hostname, c->stored,
                  peer_is_exit_node(ml, p) ? " (exit node)" : "");
     }
