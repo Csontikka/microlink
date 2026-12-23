@@ -131,6 +131,15 @@ static void chacha20_block(const uint32_t *s, uint32_t ks[16]) {
 
 typedef uint32_t __attribute__((may_alias)) chacha20_word;
 
+#ifdef __XTENSA__
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ESP32S3 && __XTENSA_WINDOWED_ABI__
+#define CHACHA20_XTENSA_ASM 1
+// chacha20_xtensa.S
+void chacha20_xor_block_xtensa(const uint32_t state[16], chacha20_word *out, const chacha20_word *in);
+#endif
+#endif
+
 void chacha20(struct chacha20_ctx *ctx, uint8_t *out, const uint8_t *in, uint32_t len) {
 	uint32_t ks[16];
 	uint8_t stream[CHACHA20_BLOCK_SIZE];
@@ -138,6 +147,17 @@ void chacha20(struct chacha20_ctx *ctx, uint8_t *out, const uint8_t *in, uint32_
 	const int words = (((uintptr_t)out | (uintptr_t)in) & 3) == 0
 		&& __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__;
 
+#ifdef CHACHA20_XTENSA_ASM
+	if (words) {
+		for (; len >= CHACHA20_BLOCK_SIZE; len -= CHACHA20_BLOCK_SIZE) {
+			chacha20_xor_block_xtensa(ctx->state, (chacha20_word *)out, (const chacha20_word *)in);
+			ctx->state[12] = PLUSONE(ctx->state[12]);
+			out += CHACHA20_BLOCK_SIZE;
+			in += CHACHA20_BLOCK_SIZE;
+		}
+		if (!len) return;
+	}
+#endif
 	while (len) {
 		chacha20_block(ctx->state, ks);
 		// Word 12 is a block counter
