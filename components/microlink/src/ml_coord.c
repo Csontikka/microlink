@@ -3877,36 +3877,48 @@ void ml_coord_task(void *arg) {
                     /* Try IPv4 parse first */
                     if (ml_stun_parse_response(stun_pkt.data, stun_pkt.len,
                                                 &pub_ip, &pub_port)) {
-                        if (ml->stun_public_ip == 0) {
-                            /* First STUN result (primary server) */
-                            ml->stun_public_ip = pub_ip;
-                            ml->stun_public_port = pub_port;
-                            ml->stun_retry_count = 0;
-                            /* Send probe to fallback for symmetric NAT check */
-                            if (!ml->stun_nat_checked && ml->stun_fallback_ip) {
-                                ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
-                                                       ML_STUN_FALLBACK_PORT);
-                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
-                            }
-                        } else if (!ml->stun_nat_checked) {
-                            /* Second STUN result (fallback) — compare ports */
+                        /* Which server answered decides what the answer means. The
+                         * mapping varies if two different servers saw two different
+                         * ports. Taking "the second answer" for the other server's
+                         * was wrong whenever that probe was lost or the first server
+                         * answered twice: same server, same port, and a symmetric NAT
+                         * was reported as a cone. */
+                        uint32_t src = stun_pkt.src_ip;
+                        bool other_server = ml->stun_public_ip != 0 && ml->stun_public_src != 0 &&
+                                            src != 0 && src != ml->stun_public_src;
+                        if (other_server && !ml->stun_nat_checked) {
                             ml->stun_secondary_port = pub_port;
                             ml->stun_nat_checked = true;
-                            if (ml->stun_public_port != pub_port) {
-                                ml->nat_mapping_varies = true;
+                            ml->nat_mapping_varies = ml->stun_public_port != pub_port;
+                            if (ml->nat_mapping_varies) {
                                 ESP_LOGW(TAG, "Symmetric NAT detected: port %u vs %u "
                                          "(direct connections unlikely)",
                                          ml->stun_public_port, pub_port);
                             } else {
-                                ml->nat_mapping_varies = false;
                                 ESP_LOGI(TAG, "Cone NAT: port %u consistent "
                                          "(direct connections possible)", pub_port);
                             }
-                        } else {
-                            /* Periodic re-probe — update primary result */
+                        }
+                        /* The fallback's answer to the NAT check is not our endpoint
+                         * while the primary serves; every other answer is. */
+                        bool check_only = other_server && src == ml->stun_fallback_ip &&
+                                          !ml->stun_using_fallback;
+                        if (!check_only) {
                             ml->stun_public_ip = pub_ip;
                             ml->stun_public_port = pub_port;
+                            ml->stun_public_src = src;
                             ml->stun_retry_count = 0;
+                            /* Ask the fallback too, until it has answered once. The
+                             * probe is a single datagram, so it is repeated with the
+                             * periodic re-probes, a few times at most. */
+                            if (!ml->stun_nat_checked && ml->stun_fallback_ip &&
+                                src != ml->stun_fallback_ip &&
+                                ml->stun_nat_tries < ML_STUN_NAT_CHECK_TRIES) {
+                                ml->stun_nat_tries++;
+                                ml_stun_send_probe_to(ml, ml->stun_fallback_ip,
+                                                       ML_STUN_FALLBACK_PORT);
+                                ESP_LOGI(TAG, "Sent STUN to fallback for NAT type detection");
+                            }
                         }
                         parsed = true;
                     }

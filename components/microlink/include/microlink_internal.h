@@ -85,6 +85,7 @@ extern "C" {
  * collapse. ml_rx_packet_t is small (ptr+len+meta); 32 is ~1KB internal. */
 #define ML_WG_RX_WAIT_MS        10   /* net_io: wait for the next packet of a WireGuard burst */
 #define ML_WG_RX_BURST          32   /* net_io: packets before the other sockets get a look */
+#define ML_STUN_NAT_CHECK_TRIES  5   /* coord: NAT-check probes to the second STUN server */
 #define ML_WG_RX_QUEUE_DEPTH    32
 #define ML_STUN_RX_QUEUE_DEPTH  4
 #define ML_COORD_CMD_QUEUE_DEPTH 4
@@ -625,6 +626,8 @@ struct microlink_s {
 
     /* Symmetric NAT detection */
     uint16_t stun_secondary_port;   /* Mapped port from second STUN server */
+    uint32_t stun_public_src;       /* Server that reported stun_public_port (host order) */
+    uint8_t stun_nat_tries;         /* NAT-check probes sent to the fallback */
     bool stun_nat_checked;          /* true if symmetric NAT check completed */
     bool nat_mapping_varies;        /* true = symmetric NAT (direct won't work) */
 
