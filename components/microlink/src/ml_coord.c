@@ -3659,6 +3659,11 @@ void ml_coord_task(void *arg) {
             /* Pre-resolve STUN servers (cached, only resolves once) */
             ml_stun_resolve_servers(ml);
             /* Reset retry state for fresh probe sequence */
+            /* A (re)connect may be on another network: judge its NAT again. Until
+             * then MappingVariesByDestIP is left out of the netinfo. */
+            ml->stun_nat_checked = false;
+            ml->stun_nat_tries = 0;
+            ml->stun_public_src = 0;
             ml->stun_retry_count = 1;  /* First probe counts as attempt 1 */
             ml->stun_using_fallback = false;
             ml->stun_last_probe_ms = ml_get_time_ms();
@@ -3904,6 +3909,12 @@ void ml_coord_task(void *arg) {
                         bool check_only = other_server && src == ml->stun_fallback_ip &&
                                           !ml->stun_using_fallback;
                         if (!check_only) {
+                            /* Another public address without a reconnect (the uplink's
+                             * WAN changed): the old verdict is about the old path. */
+                            if (!other_server && ml->stun_public_ip != 0 && ml->stun_public_ip != pub_ip) {
+                                ml->stun_nat_checked = false;
+                                ml->stun_nat_tries = 0;
+                            }
                             ml->stun_public_ip = pub_ip;
                             ml->stun_public_port = pub_port;
                             ml->stun_public_src = src;
