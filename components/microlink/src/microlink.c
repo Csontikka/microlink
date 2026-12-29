@@ -21,6 +21,9 @@
 #include <fcntl.h>
 #include <time.h>
 #include "lwip/sockets.h"
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+#include "freertos/idf_additions.h"
+#endif
 #include "wireguard-platform.h"
 
 #ifdef CONFIG_ML_ENABLE_CELLULAR
@@ -504,16 +507,16 @@ skip_bsd_socket:
     /* Create tasks */
     BaseType_t ret;
 
-    ret = xTaskCreatePinnedToCore(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
-                                   ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
+    ret = ml_task_create(ml_net_io_task, "ml_net_io", ML_TASK_NET_IO_STACK,
+                         ml, ML_TASK_NET_IO_PRIO, &ml->net_io_task, ML_TASK_NET_IO_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create net_io task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
+    ret = ml_task_create(ml_derp_tx_task, "ml_derp_tx", ML_TASK_DERP_TX_STACK,
+                         ml, ML_TASK_DERP_TX_PRIO, &ml->derp_tx_task, ML_TASK_DERP_TX_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create derp_tx task");
         return ESP_FAIL;
@@ -524,25 +527,25 @@ skip_bsd_socket:
      * and TX (mbedtls_ssl_write) run concurrently on the same ssl context (one
      * reader + one writer = the documented mbedtls threading model). Same
      * stack/prio/core as the writer so the two time-slice predictably on core 0. */
-    ret = xTaskCreatePinnedToCore(ml_derp_rx_task, "ml_derp_rx", ML_TASK_DERP_TX_STACK,
-                                   ml, ML_TASK_DERP_TX_PRIO, &ml->derp_rx_task, ML_TASK_DERP_TX_CORE);
+    ret = ml_task_create(ml_derp_rx_task, "ml_derp_rx", ML_TASK_DERP_TX_STACK,
+                         ml, ML_TASK_DERP_TX_PRIO, &ml->derp_rx_task, ML_TASK_DERP_TX_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create derp_rx task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
-                                   ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
+    ret = ml_task_create(ml_coord_task, "ml_coord", ML_TASK_COORD_STACK,
+                         ml, ML_TASK_COORD_PRIO, &ml->coord_task, ML_TASK_COORD_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create coord task");
         return ESP_FAIL;
     }
     __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
 
-    ret = xTaskCreatePinnedToCore(ml_wg_mgr_task, "ml_wg_mgr",
-                                   ml->config.pq_hybrid_enabled ? ML_TASK_WG_MGR_STACK_PQ : ML_TASK_WG_MGR_STACK,
-                                   ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
+    ret = ml_task_create(ml_wg_mgr_task, "ml_wg_mgr",
+                         ml->config.pq_hybrid_enabled ? ML_TASK_WG_MGR_STACK_PQ : ML_TASK_WG_MGR_STACK,
+                         ml, ML_TASK_WG_MGR_PRIO, &ml->wg_mgr_task, ML_TASK_WG_MGR_CORE);
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create wg_mgr task");
         return ESP_FAIL;
@@ -606,7 +609,7 @@ esp_err_t microlink_stop(microlink_t *ml) {
     }
 
     /* Wait for tasks to exit (they check ML_EVT_SHUTDOWN_REQUEST).
-     * Tasks call vTaskDelete(NULL) to self-delete, so we must NOT call
+     * Tasks self-delete (ml_task_delete_self), so we must NOT call
      * vTaskDelete() on them again — that causes a crash in uxListRemove
      * because the task's list node is already invalid. Wait for them to
      * sign off (ml_task_exiting) -- bounded, but NOT a fixed delay: a
@@ -739,6 +742,27 @@ void microlink_destroy(microlink_t *ml) {
 /* ============================================================================
  * State Queries
  * ========================================================================== */
+
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+/* Use PSRAM stacks only if PSRAM is actually present. That does not change at runtime, so create and delete always agree. */
+static bool ml_stacks_in_psram(void) { return heap_caps_get_total_size(MALLOC_CAP_SPIRAM) > 0; }
+#endif
+
+BaseType_t ml_task_create(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
+                          UBaseType_t prio, TaskHandle_t *h, BaseType_t core) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    if (ml_stacks_in_psram())
+        return xTaskCreatePinnedToCoreWithCaps(fn, name, stack, arg, prio, h, core, MALLOC_CAP_SPIRAM);
+#endif
+    return xTaskCreatePinnedToCore(fn, name, stack, arg, prio, h, core);
+}
+
+void ml_task_delete_self(void) {
+#if CONFIG_ML_TASK_STACKS_IN_PSRAM
+    if (ml_stacks_in_psram()) { vTaskDeleteWithCaps(NULL); return; }
+#endif
+    vTaskDelete(NULL);
+}
 
 void ml_task_exiting(microlink_t *ml) {
     if (ml) __atomic_sub_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);

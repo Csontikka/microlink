@@ -20,6 +20,26 @@ menu "MicroLink V2 Configuration"
 
             Zero-copy mode contributed by dj-oyu (https://github.com/dj-oyu/microlink)
 
+    config ML_TASK_STACKS_IN_PSRAM
+        bool "Allocate the five microlink task stacks in PSRAM"
+        depends on SPIRAM
+        default n
+        help
+            microlink_start() creates five tasks (net_io, derp_tx, derp_rx, coord,
+            wg_mgr). Their stacks take tens of KB of internal RAM. With this option
+            the stacks are allocated in PSRAM (xTaskCreatePinnedToCoreWithCaps), which
+            leaves that much more internal RAM free.
+
+            Needs PSRAM and CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM (formerly
+            CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY; default y on ESP32-S3). As that
+            option says, a task with a PSRAM stack must never touch its stack while the
+            flash cache is disabled (flash writes), unless the code and data run from PSRAM
+            (CONFIG_SPIRAM_XIP_FROM_PSRAM).
+
+            If no PSRAM is found at runtime the tasks are created in internal RAM as before.
+            The tasks free their own stack and task block when they end
+            (vTaskDeleteWithCaps), so microlink_stop()/microlink_start() does not leak.
+
     config ML_MAX_PEERS
         int "Maximum simultaneous WireGuard peers"
         default 16
