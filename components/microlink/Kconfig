@@ -39,6 +39,9 @@ menu "MicroLink V2 Configuration"
             If no PSRAM is found at runtime the tasks are created in internal RAM as before.
             The tasks free their own stack and task block when they end
             (vTaskDeleteWithCaps), so microlink_stop()/microlink_start() does not leak.
+            That only works from ESP-IDF 5.1.5, 5.2.3, 5.3.1 and 5.4.0 on: in older
+            releases vTaskDeleteWithCaps(NULL) does not free the calling task, so the
+            build stops with an error when this option is on.
 
     config ML_MAX_PEERS
         int "Maximum simultaneous WireGuard peers"

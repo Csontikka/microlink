@@ -22,7 +22,17 @@
 #include <time.h>
 #include "lwip/sockets.h"
 #if CONFIG_ML_TASK_STACKS_IN_PSRAM
+#include "esp_idf_version.h"
 #include "freertos/idf_additions.h"
+/* vTaskDeleteWithCaps(NULL) frees the calling task itself only from these ESP-IDF releases on (checked in
+ * components/freertos/esp_additions/idf_additions.c of each tag: the branch for xTaskToDelete == the current task).
+ * In older releases it ends the task without freeing its stack and block, which brings the leak back. */
+#if !((ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 1) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 4, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 2, 3) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 3, 0)) || \
+      (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 5) && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 2, 0)))
+#error "CONFIG_ML_TASK_STACKS_IN_PSRAM needs ESP-IDF 5.1.5, 5.2.3, 5.3.1, 5.4.0 or newer: older releases do not free a WithCaps task that deletes itself"
+#endif
 #endif
 #include "wireguard-platform.h"
 
