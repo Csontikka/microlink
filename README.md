@@ -75,7 +75,7 @@ Production-ready Tailscale VPN client for the ESP32 platform with WiFi and 4G ce
 
 ### Should Work (Untested)
 
-MicroLink uses standard ESP-IDF APIs — any ESP32 variant with WiFi and sufficient RAM should work. ESP32-P4, ESP32-C3, ESP32-C6, etc. Boards with PSRAM are recommended for large tailnets (100+ peers).
+MicroLink uses standard ESP-IDF APIs, and this fork is developed and tested on the ESP32-S3 with PSRAM. Other variants build, but are not tested here. Single-core chips (ESP32-C3, ESP32-C6) are supported at build level: tasks that are pinned to core 1 on dual-core chips run on core 0 there. Boards without PSRAM are a known limit, see [ESP32 without PSRAM](#esp32-without-psram).
 
 ## Quick Start
 
@@ -177,6 +177,8 @@ pong from esp32-microlink (100.x.x.x) via DERP(dfw) in 150ms
 MapResponse buffers (H2 + JSON) are allocated from PSRAM only during coordination polling, then freed. Peak PSRAM usage is ~1MB (~12% of 8MB). Leaves 200KB+ SRAM free for your application.
 
 ### ESP32 without PSRAM
+
+> **Known limit in this fork:** the map exchange needs three buffers of the configured size (H2 receive, JSON, long-poll), and the smallest setting is 64 KB each. Without PSRAM they come from internal RAM as contiguous blocks. A user reported that on an ESP32-C3 the node registers but never receives its map, because the largest free block was about 16 KB. Treat boards without PSRAM as not working until this is reworked.
 
 Boards without PSRAM can reduce H2/JSON buffers to 64KB via menuconfig (sufficient for ~30 peers). Total SRAM usage: ~140KB. Suitable for simple sensor reporting, heartbeats, and small data payloads. Not recommended for large tailnets or memory-heavy applications.
 
