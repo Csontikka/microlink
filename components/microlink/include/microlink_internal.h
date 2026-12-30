@@ -835,9 +835,17 @@ void ml_derp_disconnect(microlink_t *ml);
 void ml_derp_free_saved_session(microlink_t *ml);
 
 /* Every microlink task calls this as its LAST statement before
- * vTaskDelete(NULL): after it returns the task must not touch ml again,
+ * ml_task_delete_self(): after it returns the task must not touch ml again,
  * because microlink_stop() may already be tearing the instance down. */
 void ml_task_exiting(microlink_t *ml);
+
+/* Create / end the five tasks that microlink_start() creates. With CONFIG_ML_TASK_STACKS_IN_PSRAM (and PSRAM present)
+ * the stack comes from PSRAM and the task block from internal RAM, both via the WithCaps API; such a task must end
+ * with vTaskDeleteWithCaps(NULL) or its stack and block leak. ml_task_delete_self() picks the right call. Use it
+ * ONLY in tasks created by ml_task_create(), never in other tasks. */
+BaseType_t ml_task_create(TaskFunction_t fn, const char *name, uint32_t stack, void *arg,
+                          UBaseType_t prio, TaskHandle_t *h, BaseType_t core);
+void ml_task_delete_self(void);
 void ml_rotate_node_key(microlink_t *ml);
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
