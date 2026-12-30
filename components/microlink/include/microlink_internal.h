@@ -53,6 +53,15 @@ extern "C" {
  * left as-is — they run closer to their ceiling. */
 #define ML_TASK_NET_IO_STACK    (6 * 1024)   /* was 8K; ~3K peak observed */
 #define ML_TASK_NET_IO_PRIO     7
+/* Single-core chips (ESP32-C3/C6, ...) have no core 1; pinning a task there
+ * asserts in xTaskCreatePinnedToCore. ML_CORE(n) folds the second core onto
+ * core 0 in a unicore build and is the identity on dual-core chips. */
+#if CONFIG_FREERTOS_UNICORE || (defined(portNUM_PROCESSORS) && portNUM_PROCESSORS == 1)
+#define ML_CORE(n) 0
+#else
+#define ML_CORE(n) (n)
+#endif
+
 #define ML_TASK_NET_IO_CORE     0
 
 #define ML_TASK_DERP_TX_STACK   (10 * 1024)  /* was 14K; ~3.7K peak observed */
@@ -68,14 +77,14 @@ extern "C" {
 #define ML_TASK_COORD_STACK     (12 * 1024)
 #endif
 #define ML_TASK_COORD_PRIO      5
-#define ML_TASK_COORD_CORE      1
+#define ML_TASK_COORD_CORE      ML_CORE(1)
 
 #define ML_TASK_WG_MGR_STACK    (8 * 1024)
 /* With the hybrid handshake on: ML-KEM-768 takes about 3 KB more of this task's stack
  * (free minimum measured 4324 B classical, 1284 B hybrid, of the 8 KB). */
 #define ML_TASK_WG_MGR_STACK_PQ (12 * 1024)
 #define ML_TASK_WG_MGR_PRIO     7
-#define ML_TASK_WG_MGR_CORE     1
+#define ML_TASK_WG_MGR_CORE     ML_CORE(1)
 
 /* Queue depths */
 /* TX 16->64 (2026-05-27): absorb speedtest bursts so packets queue instead of
