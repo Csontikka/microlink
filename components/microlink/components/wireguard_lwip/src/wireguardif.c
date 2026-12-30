@@ -1136,6 +1136,8 @@ void wireguardif_network_rx(void *arg, struct udp_pcb *pcb, struct pbuf *p, cons
 					ESP_LOGW(TAG, "[WG_RX] Initiation%s process FAILED (bad keys/timestamp, or not the kind configured for the peer)",
 						hybrid ? " (hybrid)" : "");
 				}
+				// The response is built (or was not sent): the encapsulation key is no longer needed
+				wireguard_kem_public_free(kem_public);
 			} else {
 				ESP_LOGW(TAG, "[WG_RX] Initiation MAC check FAILED");
 			}
